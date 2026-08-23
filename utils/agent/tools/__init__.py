@@ -1,0 +1,46 @@
+# Import all tools to ensure they are registered with the global ToolRegistry
+from utils.agent.tools import (
+    memory_tools,
+    discord_tools,
+    moderation_tools,
+    admin_tools,
+    external_tools,
+    ticket_tools,
+    planning_tools,
+    thread_tools,
+    automod_tools,
+    event_tools,
+    webhook_tools,
+    expression_tools,
+    voice_tools,
+    discovery_tools,
+    poll_tools,
+    stage_tools,
+    template_tools,
+    image_tools,
+    invite_tools,
+)
+
+__all__ = [
+    "memory_tools",
+    "discord_tools",
+    "moderation_tools",
+    "admin_tools",
+    "external_tools",
+    "ticket_tools",
+    "planning_tools",
+    "thread_tools",
+    "automod_tools",
+    "event_tools",
+    "webhook_tools",
+    "expression_tools",
+    "voice_tools",
+    "discovery_tools",
+    "poll_tools",
+    "stage_tools",
+    "template_tools",
+    "image_tools",
+    "invite_tools",
+]
+
+

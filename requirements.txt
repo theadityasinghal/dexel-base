@@ -1,0 +1,8 @@
+asyncpg==0.31.0
+discord.py[voice]==2.7.1
+google-genai==2.8.0
+httpx==0.28.1
+matplotlib>=3.8.0
+Pillow==12.2.0
+protobuf>=5.29.0
+python-dotenv==1.2.2

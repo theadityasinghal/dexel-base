@@ -1,0 +1,202 @@
+import io
+import inspect
+import asyncio
+import datetime
+from dataclasses import dataclass, field
+from typing import Dict, Any, List, Optional
+import discord
+from utils.agent.registry import registry
+from utils.agent.context import ToolContext
+from utils.ui import COLOR_DEFAULT
+
+
+@dataclass
+class PlanState:
+    guild_id: Optional[int]
+    channel_id: int
+    author_id: int
+    title: str
+    summary: str
+    markdown_content: str
+    phases: List[Dict[str, Any]] = field(default_factory=list)
+    completed_actions: List[str] = field(default_factory=list)
+    created_entities: Dict[str, List[int]] = field(default_factory=dict)
+    rollback_actions: List[Dict[str, Any]] = field(default_factory=list)
+    current_phase: int = 1
+    total_phases: int = 1
+    status: str = "pending_review"  # pending_review, in_progress, completed, cancelled
+    message_id: Optional[int] = None
+    original_prompt: str = ""
+
+
+def build_plan_embed_and_file(plan: PlanState, author_name: str) -> tuple[discord.Embed, discord.File]:
+    """Constructs a Discord Embed and an attached .md file for the Implementation Plan."""
+    embed = discord.Embed(
+        title=f"Implementation Plan: {plan.title}",
+        description=plan.summary or "A comprehensive multi-phase plan has been drafted for your review.",
+        color=COLOR_DEFAULT,
+    )
+
+    if plan.phases:
+        for idx, phase in enumerate(plan.phases, start=1):
+            phase_name = phase.get("name", f"Phase {idx}")
+            phase_desc = phase.get("description", "Details in attached plan.")
+            items = phase.get("items", [])
+            items_text = "\n".join(f"• {it}" for it in items[:4]) if items else phase_desc
+            if len(items) > 4:
+                items_text += f"\n• *(+{len(items) - 4} more items)*"
+            embed.add_field(name=f"Phase {idx}: {phase_name}", value=items_text, inline=False)
+
+    status_str = {
+        "pending_review": "⏳ Pending User Review & Approval",
+        "in_progress": f"⚡ In Progress (Phase {plan.current_phase}/{plan.total_phases})",
+        "completed": "✅ Completed End-to-End",
+        "cancelled": "🛑 Cancelled",
+    }.get(plan.status, plan.status)
+
+    embed.add_field(name="Plan Status", value=status_str, inline=True)
+    embed.set_footer(text=f"Requested by {author_name} • Click Approve to begin execution or Comment to adjust")
+
+    # Generate .md attachment
+    file_bytes = plan.markdown_content.encode("utf-8")
+    md_file = discord.File(io.BytesIO(file_bytes), filename="implementation_plan.md")
+    return embed, md_file
+
+
+@registry.register(
+    name="propose_implementation_plan",
+    description=(
+        "Propose a comprehensive, multi-phase Implementation Plan (with a full markdown document) "
+        "for complex server setups, channel reorganizations, role hierarchies, or multi-step administrative overhauls. "
+        "Must be called BEFORE staging destructive or multi-stage actions when the user asks for an end-to-end setup. "
+        "Always bundle as many simultaneous independent actions into each phase as possible, and only create separate phases for actions that strictly depend on prior phases."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "title": {"type": "string", "description": "Brief title of the implementation plan (e.g. 'Gaming Server End-to-End Setup')."},
+            "summary": {"type": "string", "description": "High-level summary of what the plan accomplishes."},
+            "markdown_content": {
+                "type": "string",
+                "description": "The complete, detailed implementation plan formatted in Markdown (including goal, phases breakdown, list of categories, channels, roles with permissions, and verification steps).",
+            },
+            "phases": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "phase_number": {"type": "integer"},
+                        "name": {"type": "string", "description": "Phase title (e.g. 'Base Categories & Roles')"},
+                        "description": {"type": "string", "description": "Brief phase description"},
+                        "items": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "List of ALL simultaneous actions/items in this phase. Must include all independent actions that can be executed concurrently in this phase (e.g. ['Create category GAMING HUB', 'Create category COMMUNITY', 'Create role Gamer', 'Create role VIP']).",
+                        },
+                    },
+                    "required": ["phase_number", "name"],
+                },
+                "description": "List of structured execution phases. Each phase MUST bundle as many simultaneous independent actions as possible. Only separate phases when actions have strict dependencies on prior phases.",
+            },
+        },
+        "required": ["title", "summary", "markdown_content"],
+    },
+    category="admin",
+    subagent="server_admin",
+)
+async def propose_implementation_plan(
+    ctx: ToolContext,
+    title: str,
+    summary: str,
+    markdown_content: str,
+    phases: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    phases_list = phases or []
+    total_phases = len(phases_list) if phases_list else 1
+
+    plan_state = PlanState(
+        guild_id=ctx.guild_id,
+        channel_id=ctx.channel_id,
+        author_id=ctx.author_id,
+        title=title.strip(),
+        summary=summary.strip(),
+        markdown_content=markdown_content.strip(),
+        phases=phases_list,
+        current_phase=1,
+        total_phases=total_phases,
+        status="pending_review",
+        original_prompt=getattr(ctx.message, "content", ""),
+    )
+
+    ctx.extra["proposed_plan"] = plan_state
+
+    from utils.agent.tools.moderation_tools import ImplementationPlanView
+    ctx.attached_view = ImplementationPlanView(ctx, plan_state)
+
+    return {
+        "status": "plan_proposed",
+        "title": title,
+        "total_phases": total_phases,
+        "instruction": (
+            f"Implementation plan '{title}' has been drafted and attached with a full .md document. "
+            f"Present the plan overview to the user and inform them they can click 'Approve Plan' to begin execution, "
+            f"or 'Add Comment' (or type in chat) to request any adjustments."
+        ),
+    }
+
+
+@registry.register(
+    name="rollback_last_action_plan",
+    description="Roll back / revert the most recent batch of staged administrative or moderation actions executed in this channel.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "reason": {"type": "string", "description": "Optional reason for reverting the actions."}
+        },
+    },
+    required_perm="manage_guild",
+    category="admin",
+    subagent="server_admin",
+)
+async def rollback_last_action_plan(ctx: ToolContext, reason: Optional[str] = None) -> Dict[str, Any]:
+    """Autonomous rollback tool allowing the agent to cleanly undo recent staged changes."""
+    from utils.agent.tools.moderation_tools import RECENT_ROLLBACK_STACKS
+
+    rollback_items = RECENT_ROLLBACK_STACKS.get(ctx.channel_id, [])
+    if not rollback_items:
+        return {
+            "status": "no_actions_to_rollback",
+            "message": "No recent executed action plans found in this channel to roll back.",
+            "recovery_hint": "Actions can only be rolled back within 15 minutes of execution in the same channel.",
+        }
+
+    revert_log = []
+    for item in reversed(rollback_items):
+        try:
+            r_func = item.get("rollback_func")
+            if callable(r_func):
+                res = r_func()
+                if inspect.iscoroutine(res) or asyncio.iscoroutine(res):
+                    await res
+                revert_log.append(f"Reverted: {item.get('description', 'Action')}")
+            elif item.get("entity_type") == "channel" and ctx.guild:
+                ch = ctx.guild.get_channel(item.get("entity_id"))
+                if ch:
+                    await ch.delete(reason=f"Action plan rollback: {reason or 'Requested by user'}")
+                    revert_log.append(f"Deleted channel #{item.get('entity_name', 'channel')}")
+            elif item.get("entity_type") == "role" and ctx.guild:
+                r = ctx.guild.get_role(item.get("entity_id"))
+                if r:
+                    await r.delete(reason=f"Action plan rollback: {reason or 'Requested by user'}")
+                    revert_log.append(f"Deleted role @{item.get('entity_name', 'role')}")
+        except Exception as e:
+            revert_log.append(f"Failed to revert {item.get('description', 'action')}: {str(e)}")
+
+    RECENT_ROLLBACK_STACKS.pop(ctx.channel_id, None)
+
+    return {
+        "status": "rollback_completed",
+        "actions_reverted": len(revert_log),
+        "revert_log": revert_log,
+        "instruction": f"Successfully rolled back {len(revert_log)} changes. Inform the user.",
+    }
