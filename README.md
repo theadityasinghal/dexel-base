@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/banner.png" alt="Dexel Base Banner" width="100%" />
+
 # Dexel Base
 
 A production-grade, multi-purpose Discord bot. Open sourced as a reference implementation of an autonomous AI agent, a self-migrating database layer, and a Discord Components V2 design system.
@@ -8,6 +10,7 @@ A production-grade, multi-purpose Discord bot. Open sourced as a reference imple
 [![discord.py 2.7](https://img.shields.io/badge/discord.py-2.7.1-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discordpy.readthedocs.io/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-14+-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![Google Gemini](https://img.shields.io/badge/Google_Gemini-function_calling-4285F4?style=for-the-badge&logo=google&logoColor=white)](https://ai.google.dev/)
+[![Discord Community](https://img.shields.io/badge/Discord-Community-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/7M6SEADEYQ)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](LICENSE)
 
 </div>
@@ -187,7 +190,9 @@ Without `GOOGLE_LLM_API` the bot still runs. Every AI surface degrades gracefull
 
 Contributions are welcome! Please read our [`CONTRIBUTING.md`](CONTRIBUTING.md) guidelines and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) before getting started. Security vulnerabilities should be reported according to [`SECURITY.md`](SECURITY.md).
 
-For in-depth architectural conventions (cog structure, Components V2 rules, database patterns, startup gotchas), refer to [`AGENTS.md`](AGENTS.md).
+For release history and version notes, see [`CHANGELOG.md`](CHANGELOG.md). For in-depth architectural conventions (cog structure, Components V2 rules, database patterns, startup gotchas), refer to [`AGENTS.md`](AGENTS.md).
+
+Join our [Discord Community](https://discord.gg/7M6SEADEYQ) to discuss development, get help with self-hosting, or share feedback.
 
 
 ## License
