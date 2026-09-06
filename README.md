@@ -18,13 +18,14 @@ A production-grade, multi-purpose Discord bot. Open sourced as a reference imple
 
 | Area | Highlights |
 |---|---|
-| **AI agent** | ReAct loop with parallel tool execution, model cascade and conversation self-repair, 100+ tools across 7 categories, sub-agent delegation, staged action plans with approval flows, per-user long-term memory, vision and voice input |
+| **AI agent & BYOK** | ReAct loop with parallel tool execution, model cascade and conversation self-repair, 100+ tools across 7 categories, BYOK Key Studio (OpenAI, Gemini, OpenRouter), sub-agent delegation, staged action plans with approval flows, per-user long-term memory, vision and voice input |
+| **Music system** | High-fidelity audio streaming powered by Wavelink 3.x & Lavalink v4. Interactive now-playing cards with live playback controls, queue management, volume, seek, loop, shuffle, and self-contained `lavalink/` docker configuration |
 | **Ticketing** | 7-step setup wizard, button panels, AI-answered tickets with a semantic FAQ knowledge base (RAG via embeddings and cosine similarity), staff escalation, auto-close timers, AI-generated resolution summaries |
 | **Giveaways** | Wizard-driven creation, entry gates (roles, activity points, account/server age), weighted ticket multipliers, pause/resume/edit/reroll, split-or-steal mode |
 | **Moderation** | Warn/kick/ban/timeout/purge/lock/slowmode with infraction history, temp-ban scheduler, nickname dehoisting, master audit log (14 raw listeners deduplicated into interactive log cards) |
 | **Starboard** | Raw-reaction listeners, config dashboard, leaderboards, per-guild thresholds and emoji |
 | **Activity & levels** | Hourly/daily/monthly XP rollups, per-channel/role multipliers, role tiers with DM notifications, matplotlib progression graphs |
-| **Server & utility** | PIL-rendered welcome/leave graphics, invite tracking with anti-fake and growth graphs, Reddit/YouTube/GitHub feeds, natural-language reminders with timezones, channel summaries, arXiv research, LeetCode stats, counting game, AI image generation |
+| **Server & utility** | PIL-rendered welcome/leave graphics, invite tracking with anti-fake and growth graphs, Reddit/YouTube/GitHub feeds, multi-scope AFK with inbox delivery, instant Google Translate, natural-language reminders with timezones, channel summaries, arXiv research, LeetCode stats, counting game, AI image generation |
 
 Every interactive surface uses **Discord Components V2** (`LayoutView` + `Container`). No legacy embed-only interfaces.
 
@@ -69,29 +70,34 @@ dexel-base/
 │                          check, global error handling, command sync
 ├── config.py              Frozen dataclass reading .env: tokens, IDs, prompts
 ├── hyperparams.py         Every tunable limit / cadence / budget in one file
+├── lavalink/              Lavalink v4 server: docker-compose.yml & application.yml
 ├── cogs/
-│   ├── ai/                /ai chat|setup|usage|reset, /summarize, /paper,
-│   │                      DM + bound-channel agent listeners, quota UIs
-│   ├── games/             Counting channel game
-│   ├── meta/              /help (hand-crafted catalog), /about, /invite,
-│   │                      /ping, guild join/leave onboarding flows
-│   ├── moderation/        Infractions, temp bans, dehoist, audit-log autolog
-│   ├── server/            Activity & levels, greetings graphics, invites,
-│   │                      /server info + rules import
-│   └── utility/           Tickets, giveaways, starboard, feeds, reminders,
-│                          imagine, transcribe, profile, settings, leetcode
+│   ├── ai/                /ai chat|setup|usage|reset|keys|models, /summarize,
+│   │                      /paper, /imagine, DM + bound-channel agent listeners
+│   ├── games/             /counting setup|reset|stats|disable math minigame
+│   ├── meta/              /help (hand-crafted catalog), /getstarted, /about,
+│   │                      /invite, /ping, guild join/leave onboarding flows
+│   ├── moderation/        /autolog, /dehoist, /nuke, /slowmode, /ban, /kick,
+│   │                      /timeout, /warn, /modlogs
+│   ├── server/            /activity, /greeting, /invites, /server
+│   └── utility/           /play, /queue, /nowplaying (music), /afk, /translate,
+│                          /starboard, /feed, /ticket, /remind, /transcribe,
+│                          /profile, /settings, /leetcode
 ├── utils/
 │   ├── agent/             The agent framework (see above)
-│   ├── db.py              DatabaseManager over asyncpg: ~150 methods,
-│   │                      create_tables() self-migration for 30+ tables
+│   ├── db/                Modular asyncpg DatabaseManager with domain mixins:
+│   │                      activity, afk, ai, autolog, counting, feeds,
+│   │                      giveaway, moderation, reminders, starboard, tickets
 │   ├── ui.py              Components V2 design system (cards, paginators,
 │   │                      confirmations, welcome views)
 │   ├── llm.py             LLMHelper, personas, embeddings, dynamic prompts
+│   ├── llm_pool.py        Multi-provider client pool (Gemini, OpenAI, OpenRouter)
+│   ├── crypto.py          AES-GCM encryption for user BYOK API keys
 │   ├── rate_limiter.py    Sliding windows (user/guild/AI-global), blacklists
 │   ├── error_logger.py    Discord error-channel sink + logging handler
 │   └── ...                activity cache, feeds service, image generator,
 │                          transcriber, time parser, invite graph, etc.
-└── assets/                Welcome-card background + Inter font
+└── assets/                Welcome-card & canvas templates + Inter font
 ```
 
 **Database:** plain PostgreSQL via `asyncpg`, no ORM, no vendor lock-in. Any Postgres 14+ DSN works (local Docker, Supabase, Neon, Railway). All tables and indexes are created idempotently at startup (`CREATE TABLE IF NOT EXISTS` inside `DatabaseManager.create_tables()`), so there is no migration script to run. Ever.
@@ -116,6 +122,10 @@ Change a number, restart the bot. Done.
 - **PostgreSQL 14+**. The quickest option is Docker:
   ```bash
   docker run -d --name dexel-db -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=dexel -p 5432:5432 postgres:16
+  ```
+- **Lavalink v4** (for music streaming). A ready-to-run container is included:
+  ```bash
+  cd lavalink && docker compose up -d && cd ..
   ```
 - A **Discord application**. Create one at [discord.com/developers/applications](https://discord.com/developers/applications)
 

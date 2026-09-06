@@ -19,23 +19,78 @@ TOOL_CATEGORY_DESCRIPTIONS = {
 
 @registry.register(
     name="list_bot_tools",
-    description="List and discover available autonomous agent tools in Dexel, optionally filtered by a specific category (admin, moderation, discord, external, memory, support, discovery).",
+    description=(
+        "Search or list available autonomous agent tools across all 6 specialists in Dexel. "
+        "Use this to find which specialist subagent to delegate to for any task. "
+        "Filter by search query keyword (e.g. 'prune', 'webhook', 'soundboard', 'ban') "
+        "or by category ('admin', 'moderation', 'discord', 'external', 'memory', 'support', 'discovery')."
+    ),
     parameters={
         "type": "object",
         "properties": {
+            "query": {
+                "type": "string",
+                "description": "Search keyword to match against tool names and descriptions (e.g. 'prune', 'emoji', 'audit', 'invite', 'reaction').",
+            },
             "category": {
                 "type": "string",
                 "description": "Optional category filter: 'admin', 'moderation', 'discord', 'external', 'memory', 'support', 'discovery'.",
-            }
+            },
         },
     },
     category="discovery",
+    subagent="general",
 )
-async def list_bot_tools(ctx: ToolContext, category: Optional[str] = None) -> Dict[str, Any]:
-    """Returns a structured catalog of registered agent tools."""
+async def list_bot_tools(
+    ctx: ToolContext,
+    query: Optional[str] = None,
+    category: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Returns matching agent tools with their owning specialist subagent and delegation guidance."""
     cat_filter = category.lower().strip() if category else None
-    catalog: Dict[str, List[Dict[str, str]]] = {}
+    query_filter = query.lower().strip() if query else None
 
+    # Keyword search mode
+    if query_filter:
+        matches = []
+        for name, entry in registry._tools.items():
+            tool_cat = entry.get("category", "general")
+            if cat_filter and cat_filter != tool_cat and cat_filter not in tool_cat:
+                continue
+
+            tool_desc = entry.get("description", "")
+            tool_subagent = entry.get("subagent", "general")
+
+            # Check if query matches name, description, category, or subagent
+            if (
+                query_filter in name.lower()
+                or query_filter in tool_desc.lower()
+                or query_filter in tool_cat.lower()
+                or query_filter in tool_subagent.lower()
+            ):
+                matches.append({
+                    "name": name,
+                    "specialist": tool_subagent,
+                    "category": tool_cat,
+                    "description": tool_desc,
+                    "required_permission": entry.get("required_perm") or "None",
+                    "delegation_instruction": (
+                        f"Delegate to specialist '{tool_subagent}' using delegate_to_specialist"
+                        if tool_subagent != "general"
+                        else "Callable directly by orchestrator."
+                    ),
+                })
+
+        return {
+            "status": "success",
+            "query": query,
+            "category_filter": category or "all",
+            "matches_found": len(matches),
+            "tools": matches[:25],
+        }
+
+    # Category catalog mode
+    catalog: Dict[str, List[Dict[str, str]]] = {}
     for name, entry in registry._tools.items():
         tool_cat = entry.get("category", "general")
         if cat_filter and cat_filter != tool_cat and cat_filter not in tool_cat:
@@ -44,12 +99,13 @@ async def list_bot_tools(ctx: ToolContext, category: Optional[str] = None) -> Di
         if tool_cat not in catalog:
             catalog[tool_cat] = []
 
+        subagent_name = entry.get("subagent", "general")
         catalog[tool_cat].append({
             "name": name,
+            "specialist": subagent_name,
             "description": entry.get("description", ""),
             "required_perm": entry.get("required_perm") or "None",
             "owner_only": entry.get("owner_only", False),
-            "subagent": entry.get("subagent", "general"),
         })
 
     return {
@@ -69,7 +125,7 @@ async def list_bot_tools(ctx: ToolContext, category: Optional[str] = None) -> Di
         "properties": {
             "tool_name": {
                 "type": "string",
-                "description": "Exact name of the tool to inspect (e.g. 'stage_channel_creation', 'google_web_search', 'search_faq').",
+                "description": "Exact name of the tool to inspect (e.g. 'stage_channel_creation', 'web_search', 'search_faq').",
             }
         },
         "required": ["tool_name"],
@@ -100,13 +156,13 @@ async def get_tool_info(ctx: ToolContext, tool_name: str) -> Dict[str, Any]:
 
 @registry.register(
     name="list_bot_commands",
-    description="List user-facing Discord slash commands in Dexel, grouped by feature area (ai, moderation, tickets, giveaways, reminders, activity, server, games, utility).",
+    description="List user-facing Discord slash commands in Dexel, grouped by feature area (ai, moderation, tickets, economy, giveaways, reminders, activity, server, games, utility, premium).",
     parameters={
         "type": "object",
         "properties": {
             "category": {
                 "type": "string",
-                "description": "Optional category filter: 'ai', 'moderation', 'tickets', 'giveaways', 'reminders', 'activity', 'server', 'games', 'utility'.",
+                "description": "Optional category filter: 'ai', 'moderation', 'tickets', 'giveaways', 'reminders', 'activity', 'server', 'games', 'utility', 'premium'.",
             }
         },
     },

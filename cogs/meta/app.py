@@ -572,8 +572,15 @@ class AboutLayoutView(discord.ui.LayoutView):
 
         # Row 2: Public Actions
         row2 = discord.ui.ActionRow()
-        if config.INVITE_URL:
-            row2.add_item(discord.ui.Button(label="Add to Server", url=config.INVITE_URL, style=discord.ButtonStyle.link))
+        invite_url = config.INVITE_URL
+        if not invite_url and self.bot.user:
+            invite_url = discord.utils.oauth_url(
+                self.bot.user.id,
+                permissions=discord.Permissions(administrator=True),
+                scopes=("bot", "applications.commands"),
+            )
+        if invite_url:
+            row2.add_item(discord.ui.Button(label="Add to Server", url=invite_url, style=discord.ButtonStyle.link))
 
         refresh_btn = discord.ui.Button(label="Refresh", emoji="🔄", style=discord.ButtonStyle.secondary, custom_id="about_refresh")
         refresh_btn.callback = self._on_refresh_click
@@ -639,8 +646,9 @@ class AboutLayoutView(discord.ui.LayoutView):
 class InviteLayoutView(discord.ui.LayoutView):
     """Components V2 LayoutView containing direct links to add Dexel and join support."""
 
-    def __init__(self) -> None:
+    def __init__(self, bot: commands.Bot) -> None:
         super().__init__(timeout=None)
+        self.bot = bot
         self._build_layout()
 
     def _build_layout(self) -> None:
@@ -650,9 +658,17 @@ class InviteLayoutView(discord.ui.LayoutView):
         container.add_item(discord.ui.TextDisplay("### 🌐 Dexel Invite Hub\n*Add Dexel to your Discord server.*"))
         container.add_item(discord.ui.Separator(visible=True))
 
+        invite_url = config.INVITE_URL
+        if not invite_url and self.bot.user:
+            invite_url = discord.utils.oauth_url(
+                self.bot.user.id,
+                permissions=discord.Permissions(administrator=True),
+                scopes=("bot", "applications.commands"),
+            )
+
         desc_lines = []
-        if config.INVITE_URL:
-            desc_lines.append(f"{EMOJI_REPLYCONT} **[Add Dexel to Your Server]({config.INVITE_URL})**")
+        if invite_url:
+            desc_lines.append(f"{EMOJI_REPLYCONT} **[Add Dexel to Your Server]({invite_url})**")
         if config.GUILD_INVITE_LINK:
             desc_lines.append(f"{EMOJI_REPLY} **[Join Support Server]({config.GUILD_INVITE_LINK})**")
         if desc_lines:
@@ -661,8 +677,8 @@ class InviteLayoutView(discord.ui.LayoutView):
             container.add_item(discord.ui.Separator(visible=True))
 
         row1 = discord.ui.ActionRow()
-        if config.INVITE_URL:
-            row1.add_item(discord.ui.Button(label="Add to Server", url=config.INVITE_URL, style=discord.ButtonStyle.link))
+        if invite_url:
+            row1.add_item(discord.ui.Button(label="Add to Server", url=invite_url, style=discord.ButtonStyle.link))
         if config.GUILD_INVITE_LINK:
             row1.add_item(discord.ui.Button(label="Support Server", url=config.GUILD_INVITE_LINK, style=discord.ButtonStyle.link))
         if len(row1.children) > 0:
@@ -690,7 +706,7 @@ class App(commands.Cog):
     @command_cooldown(1, 3.0)
     async def invite(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
-        view = InviteLayoutView()
+        view = InviteLayoutView(self.bot)
         await interaction.followup.send(view=view)
 
     @app_commands.command(name="ping", description="Check the bot's latency")

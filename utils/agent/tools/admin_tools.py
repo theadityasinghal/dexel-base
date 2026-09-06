@@ -965,6 +965,8 @@ async def delete_channel(ctx: ToolContext, channel_id: Union[int, str], reason: 
         if is_category
         else f"Channel and its entire message history will be permanently deleted."
     )
+    if ctx.channel and channel.id == ctx.channel.id:
+        impact_desc += " ⚠️ (Active chat channel)"
 
     ctx.staged_actions.append({
         "name": "delete_channel",

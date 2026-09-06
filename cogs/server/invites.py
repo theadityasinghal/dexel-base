@@ -1,4 +1,5 @@
 import asyncio
+import io
 import logging
 import math
 from datetime import datetime, timezone
@@ -9,12 +10,14 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from utils.decorators import require_bot_in_guild
+from utils.image_generator import ImageGenerator, LeaderboardEntry
 from utils.rate_limiter import command_cooldown
 from utils.invite_graph import parse_graph_duration, generate_server_members_graph, generate_user_invites_graph
 from utils.invite_tracker import InviteTracker
 from utils.ui import (
     COLOR_DEFAULT,
     ModernV2LayoutView,
+    create_card,
     create_v2_card_view,
     create_v2_card_container,
     EMOJI_REPLY,
@@ -27,7 +30,7 @@ logger = logging.getLogger("dexel.invites")
 # --- View User Invite Codes Popup Button & View ---
 class UserInviteGraphView(ModernV2LayoutView):
     def __init__(self, bot: commands.Bot, guild: discord.Guild, target_user: discord.Member) -> None:
-        super().__init__(timeout=180)
+        super().__init__(timeout=600.0)
         self.bot = bot
         self.guild = guild
         self.target_user = target_user
@@ -107,7 +110,7 @@ class UserInviteGraphView(ModernV2LayoutView):
 # --- Server Active Invites Button & View ---
 class ServerInviteGraphView(ModernV2LayoutView):
     def __init__(self, bot: commands.Bot, guild: discord.Guild) -> None:
-        super().__init__(timeout=180)
+        super().__init__(timeout=600.0)
         self.bot = bot
         self.guild = guild
         self._build_layout()
@@ -163,117 +166,200 @@ class ServerInviteGraphView(ModernV2LayoutView):
 
 # --- Top Recruiters Paginator View ---
 class TopRecruitersPaginator(ModernV2LayoutView):
+    """Interactive Components V2 view for browsing server recruiter rankings with image cards."""
+
     def __init__(
         self,
         bot: commands.Bot,
         guild_id: int,
         author_id: int,
-        duration: Optional[str] = None,
-        duration_label: str = "All Time",
-        since_dt: Optional[datetime] = None,
+        duration: Optional[str] = "all",
         page: int = 1,
         per_page: int = 10,
     ) -> None:
-        super().__init__(timeout=120)
+        super().__init__(timeout=600.0)
         self.bot = bot
         self.guild_id = guild_id
         self.author_id = author_id
-        self.duration = duration
-        self.duration_label = duration_label
-        self.since_dt = since_dt
+        self.duration = duration or "all"
         self.page = max(1, page)
         self.per_page = per_page
         self.total_recruiters = 0
         self.vanity_count = 0
         self.max_page = 1
+        self.image_gen = ImageGenerator()
+        self._update_timeframe(self.duration)
 
-    async def build_layout(self) -> None:
+    def _update_timeframe(self, dur: str) -> None:
+        self.duration = dur
+        self.since_dt, self.duration_label, _ = parse_graph_duration(dur)
+
+    def build_layout(self) -> None:
         self.clear_items()
         container = discord.ui.Container(accent_color=COLOR_DEFAULT)
 
+        # Image Card MediaGallery
+        container.add_item(
+            discord.ui.MediaGallery(
+                discord.MediaGalleryItem("attachment://invite_leaderboard.png")
+            )
+        )
+        container.add_item(discord.ui.Separator(visible=True))
+
+        # Dropdown Timeframe Filter
+        time_row = discord.ui.ActionRow()
+        time_select = discord.ui.Select(
+            placeholder="Filter Timeframe...",
+            options=[
+                discord.SelectOption(label="All-Time", value="all", description="All-time recruiter rankings", emoji="♾️", default=(self.duration == "all")),
+                discord.SelectOption(label="Past 7 Days", value="7d", description="Recruiter rankings over the last 7 days", emoji="📅", default=(self.duration == "7d")),
+                discord.SelectOption(label="Past 14 Days", value="14d", description="Recruiter rankings over the last 14 days", emoji="📅", default=(self.duration == "14d")),
+                discord.SelectOption(label="Past 30 Days", value="30d", description="Recruiter rankings over the last 30 days", emoji="🗓️", default=(self.duration == "30d")),
+            ],
+            custom_id="invite_lb_time",
+        )
+        time_select.callback = self._on_time_change
+        time_row.add_item(time_select)
+        container.add_item(time_row)
+        container.add_item(discord.ui.Separator(visible=True))
+
+        # Nav Row
+        nav_row = discord.ui.ActionRow()
+        prev_btn = discord.ui.Button(label="◀", style=discord.ButtonStyle.secondary, disabled=(self.page <= 1), custom_id="inv_lb_prev")
+        prev_btn.callback = self._on_prev
+        nav_row.add_item(prev_btn)
+
+        page_btn = discord.ui.Button(label=f"Page {self.page} / {self.max_page}", style=discord.ButtonStyle.secondary, disabled=True, custom_id="inv_lb_count")
+        nav_row.add_item(page_btn)
+
+        next_btn = discord.ui.Button(label="▶", style=discord.ButtonStyle.secondary, disabled=(self.page >= self.max_page), custom_id="inv_lb_next")
+        next_btn.callback = self._on_next
+        nav_row.add_item(next_btn)
+
+        container.add_item(nav_row)
+        self.add_item(container)
+
+    async def render_current_page(self) -> io.BytesIO:
         db = getattr(self.bot, "db_manager", None)
         if not db:
-            container.add_item(discord.ui.TextDisplay("### ❌ Database Error\nDatabase service unavailable."))
-            self.add_item(container)
-            return
+            return io.BytesIO()
 
-        self.total_recruiters = await db.get_guild_recruiter_count(self.guild_id, since_dt=self.since_dt)
+        self.total_recruiters = await db.get_total_recruiters_count(self.guild_id, since_dt=self.since_dt)
         self.vanity_count = await db.get_guild_vanity_join_count(self.guild_id, since_dt=self.since_dt)
         self.max_page = max(1, math.ceil(self.total_recruiters / self.per_page))
         self.page = min(self.page, self.max_page)
 
         offset = (self.page - 1) * self.per_page
-        records = await db.get_guild_top_recruiters(
+        records = await db.get_invite_leaderboard(
             self.guild_id,
-            since_dt=self.since_dt,
             limit=self.per_page,
             offset=offset,
+            since_dt=self.since_dt,
         )
 
         guild = self.bot.get_guild(self.guild_id)
         guild_name = guild.name if guild else "Server"
 
-        container.add_item(discord.ui.TextDisplay(f"### 📈 Top Recruiters — {guild_name} ({self.duration_label})"))
-        container.add_item(discord.ui.Separator(visible=True))
+        caller_rank, _ = await db.get_user_invite_rank(self.guild_id, self.author_id)
+        caller_stats = await db.get_user_invites(self.guild_id, self.author_id)
+        caller_net = caller_stats.get("net", 0)
+        caller_str = f"Your Position: #{caller_rank} • {caller_net:+} net invites" if caller_rank > 0 else "Your Position: Unranked"
 
-        lines: List[str] = []
-        for idx, row in enumerate(records, start=offset + 1):
-            uid = row["user_id"]
+        max_net = max(1, records[0]["net"]) if records and records[0]["net"] > 0 else 1
+
+        async def fetch_avatar_and_name(uid: int) -> Tuple[Optional[bytes], str]:
+            member = guild.get_member(uid) if guild else None
+            user = member or self.bot.get_user(uid)
+            if not user:
+                try:
+                    user = await self.bot.fetch_user(uid)
+                except Exception:
+                    user = None
+            name = user.display_name if user else f"User {uid}"
+            av_bytes = None
+            if user:
+                try:
+                    av_bytes = await asyncio.wait_for(user.display_avatar.with_format("png").with_size(64).read(), timeout=2.5)
+                except Exception:
+                    try:
+                        av_bytes = await asyncio.wait_for(user.display_avatar.read(), timeout=2.0)
+                    except Exception:
+                        av_bytes = None
+            return av_bytes, name
+
+        user_info = await asyncio.gather(*[fetch_avatar_and_name(row["user_id"]) for row in records])
+
+        entries: List[LeaderboardEntry] = []
+        for idx, (row, (av_bytes, name)) in enumerate(zip(records, user_info), start=offset + 1):
             net = row["net"]
             reg = row["regular"]
             left = row["leaves"]
             fake = row["fakes"]
-            badge = f"#{idx}"
-            lines.append(f"{badge}. <@{uid}> — **{net:+}** net `({reg} reg, {left} left, {fake} fake)`")
+            progress = min(1.0, max(0.0, net / max_net)) if max_net > 0 and net > 0 else 0.0
 
-        if not lines:
-            container.add_item(discord.ui.TextDisplay(f"No members have recorded invites in this server during **{self.duration_label}**."))
+            entries.append(
+                LeaderboardEntry(
+                    rank=idx,
+                    name=name,
+                    avatar_bytes=av_bytes,
+                    primary_metric=f"{net:+} net",
+                    secondary_metric=f"{reg} reg • {left} left • {fake} fake",
+                    progress=progress,
+                    is_caller=(row["user_id"] == self.author_id),
+                )
+            )
+
+        badge_text = f"{self.duration_label.upper()}"
+
+        return await self.image_gen.generate_leaderboard_card(
+            title=f"{guild_name}",
+            subtitle=f"Recruiter Leaderboard • {self.duration_label}",
+            entries=entries,
+            badge_text=badge_text,
+            caller_rank_text=caller_str,
+            guild_name=guild_name,
+            accent_color="#58A6FF",
+        )
+
+    async def _on_time_change(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("You cannot control this leaderboard view.", ephemeral=True)
+            return
+        values = interaction.data.get("values", [])
+        if values and values[0] != self.duration:
+            self._update_timeframe(values[0])
+            self.page = 1
+            await interaction.response.defer()
+            buf = await self.render_current_page()
+            self.build_layout()
+            file = discord.File(buf, filename="invite_leaderboard.png")
+            await interaction.edit_original_response(attachments=[file], view=self)
         else:
-            container.add_item(discord.ui.TextDisplay("\n".join(lines)))
-
-        if self.vanity_count > 0:
-            container.add_item(discord.ui.Separator(visible=True))
-            container.add_item(discord.ui.TextDisplay(f"**Server Vanity URL:** **{self.vanity_count:,}** joins"))
-
-        container.add_item(discord.ui.Separator(visible=True))
-
-        nav_row = discord.ui.ActionRow()
-        prev_btn = discord.ui.Button(label="◀", style=discord.ButtonStyle.secondary, disabled=(self.page <= 1))
-        prev_btn.callback = self._on_prev
-        nav_row.add_item(prev_btn)
-
-        page_btn = discord.ui.Button(label=f"{self.page} / {self.max_page}", style=discord.ButtonStyle.secondary, disabled=True)
-        nav_row.add_item(page_btn)
-
-        next_btn = discord.ui.Button(label="▶", style=discord.ButtonStyle.primary, disabled=(self.page >= self.max_page))
-        next_btn.callback = self._on_next
-        nav_row.add_item(next_btn)
-
-        container.add_item(nav_row)
-        container.add_item(discord.ui.Separator(visible=True))
-        container.add_item(discord.ui.TextDisplay(f"-# {self.total_recruiters:,} Recruiters Ranked • Span: {self.duration_label}"))
-
-        self.add_item(container)
+            await interaction.response.defer()
 
     async def _on_prev(self, interaction: discord.Interaction) -> None:
         if interaction.user.id != self.author_id:
-            await interaction.response.send_message("You cannot control this paginator.", ephemeral=True)
+            await interaction.response.send_message("You cannot control this leaderboard view.", ephemeral=True)
             return
-        await interaction.response.defer()
         if self.page > 1:
             self.page -= 1
-            await self.build_layout()
-            await interaction.edit_original_response(view=self)
+            await interaction.response.defer()
+            buf = await self.render_current_page()
+            self.build_layout()
+            file = discord.File(buf, filename="invite_leaderboard.png")
+            await interaction.edit_original_response(attachments=[file], view=self)
 
     async def _on_next(self, interaction: discord.Interaction) -> None:
         if interaction.user.id != self.author_id:
-            await interaction.response.send_message("You cannot control this paginator.", ephemeral=True)
+            await interaction.response.send_message("You cannot control this leaderboard view.", ephemeral=True)
             return
-        await interaction.response.defer()
         if self.page < self.max_page:
             self.page += 1
-            await self.build_layout()
-            await interaction.edit_original_response(view=self)
+            await interaction.response.defer()
+            buf = await self.render_current_page()
+            self.build_layout()
+            file = discord.File(buf, filename="invite_leaderboard.png")
+            await interaction.edit_original_response(attachments=[file], view=self)
 
     async def get_embed(self) -> None:
         """Legacy placeholder."""
@@ -317,6 +403,17 @@ class SetFakeThresholdModal(discord.ui.Modal, title="Set Fake Account Threshold"
             await db.update_invite_config(self.guild_id, fake_threshold_days=val)
 
         await self.parent_view.refresh(interaction)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        import logging
+        logging.getLogger("dexel.invites").error(f"Error in SetFakeThresholdModal: {error}", exc_info=error)
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("An error occurred while saving threshold. Please try again.", ephemeral=True)
+            else:
+                await interaction.followup.send("An error occurred while saving threshold. Please try again.", ephemeral=True)
+        except Exception:
+            pass
 
 
 # --- Add Invite Role Modal ---
@@ -372,11 +469,22 @@ class AddInviteRoleModal(discord.ui.Modal, title="Add Invite Milestone Tier"):
         if hasattr(self.parent_view, "refresh"):
             await self.parent_view.refresh()
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        import logging
+        logging.getLogger("dexel.invites").error(f"Error in AddInviteRoleModal: {error}", exc_info=error)
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("An error occurred while saving invite milestone. Please try again.", ephemeral=True)
+            else:
+                await interaction.followup.send("An error occurred while saving invite milestone. Please try again.", ephemeral=True)
+        except Exception:
+            pass
+
 
 # --- Add Invite Role View ---
 class AddInviteRoleSelectView(ModernV2LayoutView):
     def __init__(self, bot: commands.Bot, parent_view: Any) -> None:
-        super().__init__(timeout=60)
+        super().__init__(timeout=600.0)
         self.bot = bot
         self.parent_view = parent_view
         self._build_layout()
@@ -410,7 +518,7 @@ class AddInviteRoleSelectView(ModernV2LayoutView):
 # --- Remove Invite Role View ---
 class RemoveInviteRoleSelectView(ModernV2LayoutView):
     def __init__(self, bot: commands.Bot, guild: discord.Guild, parent_view: Any, roles_data: List[Any]) -> None:
-        super().__init__(timeout=60)
+        super().__init__(timeout=600.0)
         self.bot = bot
         self.guild = guild
         self.parent_view = parent_view
@@ -475,7 +583,7 @@ class RemoveInviteRoleSelectView(ModernV2LayoutView):
 # --- Invite Roles Sub-Dashboard ---
 class InviteRolesDashboardView(ModernV2LayoutView):
     def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild, parent_view: Any) -> None:
-        super().__init__(timeout=120)
+        super().__init__(timeout=600.0)
         self.bot = bot
         self.author_id = author_id
         self.guild = guild
@@ -566,7 +674,7 @@ class InviteRolesDashboardView(ModernV2LayoutView):
 # --- Main Invite Config Dashboard ---
 class InviteConfigDashboardView(ModernV2LayoutView):
     def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild) -> None:
-        super().__init__(timeout=180)
+        super().__init__(timeout=900.0)
         self.bot = bot
         self.author_id = author_id
         self.guild = guild
@@ -698,12 +806,14 @@ class InviteConfigDashboardView(ModernV2LayoutView):
 
 
 # --- Invites Cog ---
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
+@app_commands.allowed_installs(guilds=True, users=False)
 class Invites(commands.GroupCog, name="invites", description="Enterprise Invite Tracking & Visual Analytics"):
     """Modular Invite Tracking, Analytics Graphs, and Milestone Roles Cog."""
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        self.tracker = InviteTracker()
+        self.tracker: InviteTracker = getattr(bot, "invite_tracker", None) or InviteTracker()
         self.snapshot_task.start()
         self.hourly_invite_role_audit_task.start()
 
@@ -712,6 +822,8 @@ class Invites(commands.GroupCog, name="invites", description="Enterprise Invite 
         self.hourly_invite_role_audit_task.cancel()
 
     async def _get_db(self) -> Any:
+        if hasattr(self.bot, "get_db"):
+            return await self.bot.get_db()
         return getattr(self.bot, "db_manager", None)
 
     # --- Listeners ---
@@ -828,13 +940,12 @@ class Invites(commands.GroupCog, name="invites", description="Enterprise Invite 
         # CASE 1: No user specified -> Server Total Members Timeline Graph
         if user is None:
             history_records = await db.get_guild_member_count_history(guild.id, since_dt=since_dt)
-            buf = generate_server_members_graph(guild, history_records, since_dt, duration_label)
+            buf = await asyncio.to_thread(generate_server_members_graph, guild, history_records, since_dt, duration_label)
             file = discord.File(buf, filename="server_members.png")
 
             analytics = await db.get_guild_invite_analytics(guild.id, since_dt=since_dt)
             view = ServerInviteGraphView(self.bot, guild)
-            # Add container header to view
-            card_container = create_v2_card_container(
+            embed = create_card(
                 title=f"Server Member Growth — {guild.name}",
                 fields=[
                     ("Current Members", f"**{guild.member_count:,}**", True),
@@ -845,20 +956,10 @@ class Invites(commands.GroupCog, name="invites", description="Enterprise Invite 
                     ("Active Recruiters", f"**{analytics['active_recruiters']:,}**", True),
                 ],
                 footer=f"Time Span: {duration_label}",
-                accent_color=COLOR_DEFAULT,
+                image_url="attachment://server_members.png",
+                color=COLOR_DEFAULT,
             )
-            # Prepend card container before action row in ServerInviteGraphView
-            view.clear_items()
-            view.add_item(card_container)
-            btn_container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-            row = discord.ui.ActionRow()
-            btn = discord.ui.Button(label="Active Server Invites", style=discord.ButtonStyle.secondary, emoji="🔗")
-            btn.callback = view.btn_server_codes
-            row.add_item(btn)
-            btn_container.add_item(row)
-            view.add_item(btn_container)
-
-            await interaction.followup.send(file=file, view=view)
+            await interaction.followup.send(file=file, embed=embed, view=view)
             return
 
         # CASE 2: User specified -> User Invite Breakdown Graph
@@ -867,7 +968,7 @@ class Invites(commands.GroupCog, name="invites", description="Enterprise Invite 
         rank, total_recruiters = await db.get_user_invite_rank(guild.id, target.id)
         join_records = await db.get_user_invite_history(guild.id, target.id, since_dt=since_dt)
 
-        buf = generate_user_invites_graph(guild, target, join_records, since_dt, duration_label, user_stats)
+        buf = await asyncio.to_thread(generate_user_invites_graph, guild, target, join_records, since_dt, duration_label, user_stats)
         file = discord.File(buf, filename="user_invites.png")
 
         net = user_stats["net"]
@@ -877,7 +978,7 @@ class Invites(commands.GroupCog, name="invites", description="Enterprise Invite 
         rank_str = f"#{rank} of {total_recruiters:,}" if rank > 0 else "Unranked"
 
         view = UserInviteGraphView(self.bot, guild, target)
-        card_container = create_v2_card_container(
+        embed = create_card(
             title=f"Recruiter Stats — {target.display_name}",
             thumbnail_url=target.display_avatar.url,
             fields=[
@@ -888,19 +989,10 @@ class Invites(commands.GroupCog, name="invites", description="Enterprise Invite 
                 ("Server Rank", f"**{rank_str}**", True),
             ],
             footer=f"Net = Regular ({reg}) - Leaves ({leaves}) - Fakes ({fakes}) • Span: {duration_label}",
-            accent_color=COLOR_DEFAULT,
+            image_url="attachment://user_invites.png",
+            color=COLOR_DEFAULT,
         )
-        view.clear_items()
-        view.add_item(card_container)
-        btn_container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-        row = discord.ui.ActionRow()
-        btn = discord.ui.Button(label="View Invite Codes", style=discord.ButtonStyle.secondary, emoji="🔗")
-        btn.callback = view.btn_user_codes
-        row.add_item(btn)
-        btn_container.add_item(row)
-        view.add_item(btn_container)
-
-        await interaction.followup.send(file=file, view=view)
+        await interaction.followup.send(file=file, embed=embed, view=view)
 
     @app_commands.command(name="leaderboard", description="View server top recruiters leaderboard with optional time filtering")
     @command_cooldown(1, 3.0)
@@ -927,19 +1019,17 @@ class Invites(commands.GroupCog, name="invites", description="Enterprise Invite 
 
         await interaction.response.defer()
 
-        since_dt, duration_label, _ = parse_graph_duration(duration)
-
         paginator = InviteLeaderboardView(
             bot=self.bot,
             guild_id=guild.id,
             author_id=interaction.user.id,
-            duration=duration,
-            duration_label=duration_label,
-            since_dt=since_dt,
+            duration=duration or "all",
             page=page or 1,
         )
-        await paginator.build_layout()
-        await interaction.followup.send(view=paginator)
+        buf = await paginator.render_current_page()
+        paginator.build_layout()
+        file = discord.File(buf, filename="invite_leaderboard.png")
+        await interaction.followup.send(file=file, view=paginator)
 
     @app_commands.command(name="config", description="Configure invite tracking, anti-fake criteria, and milestone role tiers")
     @command_cooldown(1, 3.0)

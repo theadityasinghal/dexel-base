@@ -88,10 +88,12 @@ class SummarizeCog(commands.Cog):
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        self.llm = LLMHelper()
+        from utils.decorators import should_be_ephemeral
         self.ctx_menu = app_commands.ContextMenu(
             name="Summarize with AI",
             callback=self.summarize_context_menu,
+            allowed_contexts=app_commands.AppCommandContext(guild=True, dm_channel=True, private_channel=True),
+            allowed_installs=app_commands.AppInstallationType(guild=True, user=True),
         )
         self.bot.tree.add_command(self.ctx_menu)
 
@@ -100,7 +102,8 @@ class SummarizeCog(commands.Cog):
 
     async def summarize_context_menu(self, interaction: discord.Interaction, message: discord.Message) -> None:
         """Message Context Menu callback: Summarize conversation surrounding this message."""
-        await interaction.response.defer(thinking=True)
+        from utils.decorators import should_be_ephemeral
+        await interaction.response.defer(thinking=True, ephemeral=should_be_ephemeral(interaction))
         raw_messages: List[discord.Message] = []
         try:
             async for msg in message.channel.history(limit=50, before=message.created_at + timedelta(seconds=1)):

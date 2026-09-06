@@ -18,28 +18,31 @@ from utils.feeds_service import (
 )
 from utils.ui import (
     COLOR_DEFAULT,
+    COLOR_PREMIUM,
     EMOJI_REPLY,
     EMOJI_REPLYCONT,
     ModernV2LayoutView,
 )
 
-COLOR_BLACK = discord.Color(0x000000)
+COLOR_BLACK = discord.Color(0x24292E)
 
 
 class BaseFeedView(ModernV2LayoutView):
     """Base Components V2 View with database access and author permission checks."""
 
-    def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild, timeout: float = 300.0):
+    def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild, timeout: float = 900.0):
         super().__init__(timeout=timeout)
         self.bot = bot
         self.author_id = author_id
         self.guild = guild
 
     async def get_db(self) -> Any:
+        if hasattr(self.bot, "get_db"):
+            return await self.bot.get_db()
         db = getattr(self.bot, "db_manager", None)
-        if not db and getattr(self.bot, "db_pool", None):
+        if not db and getattr(self.bot, "supabase_db", None):
             from utils.db import DatabaseManager
-            db = DatabaseManager(self.bot.db_pool)
+            db = DatabaseManager(self.bot.supabase_db)
         return db
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -47,6 +50,17 @@ class BaseFeedView(ModernV2LayoutView):
             await interaction.response.send_message("Only the admin configuring feeds can use these controls.", ephemeral=True)
             return False
         return True
+
+    async def update_view(self, interaction: discord.Interaction) -> None:
+        if hasattr(self, "build_components"):
+            self.build_components()
+        if interaction.response.is_done():
+            if getattr(interaction, "message", None):
+                await interaction.message.edit(view=self)
+            else:
+                await interaction.edit_original_response(view=self)
+        else:
+            await interaction.response.edit_message(view=self)
 
 
 # =====================================================================
@@ -56,9 +70,10 @@ class BaseFeedView(ModernV2LayoutView):
 class FeedMainDashboardView(BaseFeedView):
     """Components V2 Hub displaying all configured feeds, quota, and actions."""
 
-    def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild, feeds: List[Any]):
+    def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild, feeds: List[Any], is_premium: bool = False):
         super().__init__(bot, author_id, guild)
         self.feeds = list(feeds)
+        self.is_premium = is_premium
         self.build_components()
 
     def _format_source_display(self, f: Any) -> str:
@@ -104,19 +119,19 @@ class FeedMainDashboardView(BaseFeedView):
 
         container.add_item(discord.ui.Separator(visible=True))
 
-        # Usage and quota badge
+        # Quota and usage
         total_delivered = sum(f.get("total_posts_delivered", 0) for f in self.feeds)
-        plan_badge = f"Feeds • {hyperparams.FEEDS_MAX_PER_GUILD} max"
         usage_line = (
             f"**Quota & Statistics**\n"
-            f"{EMOJI_REPLYCONT} **Active Feeds**: `{current_count}/{max_feeds}` • {plan_badge}\n"
+            f"{EMOJI_REPLYCONT} **Active Feeds**: `{current_count}/{max_feeds}`\n"
             f"{EMOJI_REPLY} **Delivered**: `{total_delivered:,}` total posts dispatched\n"
         )
 
-        # Subscriptions list
+        # Subscriptions list (safely truncated to fit Discord 4000 char limits)
         feed_lines = []
         if self.feeds:
-            for f in self.feeds:
+            display_limit = 20
+            for f in self.feeds[:display_limit]:
                 status_icon = "[Active]" if f["enabled"] else "[Paused]"
                 if f.get("last_error"):
                     status_icon = "[Error]"
@@ -128,12 +143,15 @@ class FeedMainDashboardView(BaseFeedView):
                 err_info = f" `[{f['last_error']}]`" if f.get("last_error") else ""
 
                 feed_lines.append(f"`{status_icon}` {sub_display} → {ch_mention}{role_info}{wh_tag}{err_info}")
+
+            if len(self.feeds) > display_limit:
+                feed_lines.append(f"*... and {len(self.feeds) - display_limit} more configured feeds*")
         else:
             feed_lines.append("*No feeds configured yet. Click **Add Feed** below to get started.*")
 
         feed_tree = "\n".join([f"{EMOJI_REPLY if i == len(feed_lines)-1 else EMOJI_REPLYCONT} {line}" for i, line in enumerate(feed_lines)])
         overview_text = f"{usage_line}\n**Active Subscriptions**\n{feed_tree}"
-        container.add_item(discord.ui.TextDisplay(overview_text))
+        container.add_item(discord.ui.TextDisplay(overview_text[:4000]))
 
         container.add_item(discord.ui.Separator(visible=True))
 
@@ -207,12 +225,12 @@ class FeedMainDashboardView(BaseFeedView):
             await interaction.followup.send("Feed not found.", ephemeral=True)
             return
 
-        detail_view = FeedDetailManageView(self.bot, self.author_id, self.guild, feed)
+        detail_view = FeedDetailManageView(self.bot, self.author_id, self.guild, feed, self.is_premium)
         await interaction.edit_original_response(view=detail_view)
 
     async def _on_add_feed(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
-        add_view = FeedAddPlatformSelectView(self.bot, self.author_id, self.guild)
+        add_view = FeedAddPlatformSelectView(self.bot, self.author_id, self.guild, self.is_premium)
         await interaction.edit_original_response(view=add_view)
 
     async def _on_refresh(self, interaction: discord.Interaction) -> None:
@@ -231,8 +249,9 @@ class FeedMainDashboardView(BaseFeedView):
 class FeedAddPlatformSelectView(BaseFeedView):
     """Step 1: Choose Platform (Components V2)."""
 
-    def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild):
+    def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild, is_premium: bool = False):
         super().__init__(bot, author_id, guild)
+        self.is_premium = is_premium
         self.build_components()
 
     def build_components(self) -> None:
@@ -280,26 +299,26 @@ class FeedAddPlatformSelectView(BaseFeedView):
         self.add_item(container)
 
     async def _on_select_reddit(self, interaction: discord.Interaction) -> None:
-        modal = FeedInitialConfigModal(self.bot, self.author_id, self.guild)
+        modal = FeedInitialConfigModal(self.bot, self.author_id, self.guild, self.is_premium)
         await interaction.response.send_modal(modal)
 
     async def _on_select_youtube(self, interaction: discord.Interaction) -> None:
-        modal = FeedAddYouTubeModal(self.bot, self.author_id, self.guild)
+        modal = FeedAddYouTubeModal(self.bot, self.author_id, self.guild, self.is_premium)
         await interaction.response.send_modal(modal)
 
     async def _on_select_github_repo(self, interaction: discord.Interaction) -> None:
-        modal = FeedAddGitHubRepoModal(self.bot, self.author_id, self.guild)
+        modal = FeedAddGitHubRepoModal(self.bot, self.author_id, self.guild, self.is_premium)
         await interaction.response.send_modal(modal)
 
     async def _on_select_github_user(self, interaction: discord.Interaction) -> None:
-        modal = FeedAddGitHubUserModal(self.bot, self.author_id, self.guild)
+        modal = FeedAddGitHubUserModal(self.bot, self.author_id, self.guild, self.is_premium)
         await interaction.response.send_modal(modal)
 
     async def _on_back(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         db = await self.get_db()
         feeds = await db.get_guild_feed_subscriptions(self.guild.id) if db else []
-        hub_view = FeedMainDashboardView(self.bot, self.author_id, self.guild, feeds)
+        hub_view = FeedMainDashboardView(self.bot, self.author_id, self.guild, feeds, self.is_premium)
         await interaction.edit_original_response(view=hub_view)
 
 
@@ -324,11 +343,12 @@ class FeedInitialConfigModal(discord.ui.Modal, title="Configure Reddit Feed"):
         required=False,
     )
 
-    def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild):
+    def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild, is_premium: bool = False):
         super().__init__()
         self.bot = bot
         self.author_id = author_id
         self.guild = guild
+        self.is_premium = is_premium
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
@@ -353,8 +373,21 @@ class FeedInitialConfigModal(discord.ui.Modal, title="Configure Reddit Feed"):
             source_url=f"https://reddit.com/r/{clean_sub}",
             flair_filter=flair_raw,
             custom_message=msg_raw,
+            is_premium=self.is_premium,
         )
         await interaction.edit_original_response(view=picker_view)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        import logging
+        logging.getLogger("dexel.feeds").error(f"Error in FeedInitialConfigModal: {error}", exc_info=error)
+        try:
+            msg = "An error occurred while validating this Reddit feed. Please check the subreddit name and try again."
+            if not interaction.response.is_done():
+                await interaction.response.send_message(msg, ephemeral=True)
+            else:
+                await interaction.followup.send(msg, ephemeral=True)
+        except Exception:
+            pass
 
 
 class FeedAddYouTubeModal(discord.ui.Modal, title="Configure YouTube Feed"):
@@ -372,11 +405,12 @@ class FeedAddYouTubeModal(discord.ui.Modal, title="Configure YouTube Feed"):
         required=False,
     )
 
-    def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild):
+    def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild, is_premium: bool = False):
         super().__init__()
         self.bot = bot
         self.author_id = author_id
         self.guild = guild
+        self.is_premium = is_premium
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
@@ -398,8 +432,21 @@ class FeedAddYouTubeModal(discord.ui.Modal, title="Configure YouTube Feed"):
             source_url=f"https://youtube.com/channel/{channel_id}",
             flair_filter=None,
             custom_message=msg_raw,
+            is_premium=self.is_premium,
         )
         await interaction.edit_original_response(view=picker_view)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        import logging
+        logging.getLogger("dexel.feeds").error(f"Error in FeedAddYouTubeModal: {error}", exc_info=error)
+        try:
+            msg = "An error occurred while resolving this YouTube channel. Please check the channel handle and try again."
+            if not interaction.response.is_done():
+                await interaction.response.send_message(msg, ephemeral=True)
+            else:
+                await interaction.followup.send(msg, ephemeral=True)
+        except Exception:
+            pass
 
 
 class FeedAddGitHubRepoModal(discord.ui.Modal, title="Configure GitHub Repo Feed"):
@@ -430,11 +477,12 @@ class FeedAddGitHubRepoModal(discord.ui.Modal, title="Configure GitHub Repo Feed
         required=False,
     )
 
-    def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild):
+    def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild, is_premium: bool = False):
         super().__init__()
         self.bot = bot
         self.author_id = author_id
         self.guild = guild
+        self.is_premium = is_premium
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
@@ -467,8 +515,21 @@ class FeedAddGitHubRepoModal(discord.ui.Modal, title="Configure GitHub Repo Feed
             source_url=f"https://github.com/{owner}/{repo}",
             flair_filter=filter_raw,
             custom_message=msg_raw,
+            is_premium=self.is_premium,
         )
         await interaction.edit_original_response(view=picker_view)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        import logging
+        logging.getLogger("dexel.feeds").error(f"Error in FeedAddGitHubRepoModal: {error}", exc_info=error)
+        try:
+            msg = "An error occurred while validating this GitHub repository. Please verify the repository path and try again."
+            if not interaction.response.is_done():
+                await interaction.response.send_message(msg, ephemeral=True)
+            else:
+                await interaction.followup.send(msg, ephemeral=True)
+        except Exception:
+            pass
 
 
 class FeedAddGitHubUserModal(discord.ui.Modal, title="Configure GitHub User Feed"):
@@ -486,11 +547,12 @@ class FeedAddGitHubUserModal(discord.ui.Modal, title="Configure GitHub User Feed
         required=False,
     )
 
-    def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild):
+    def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild, is_premium: bool = False):
         super().__init__()
         self.bot = bot
         self.author_id = author_id
         self.guild = guild
+        self.is_premium = is_premium
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
@@ -517,8 +579,21 @@ class FeedAddGitHubUserModal(discord.ui.Modal, title="Configure GitHub User Feed
             source_url=f"https://github.com/{clean_user}",
             flair_filter=None,
             custom_message=msg_raw,
+            is_premium=self.is_premium,
         )
         await interaction.edit_original_response(view=picker_view)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        import logging
+        logging.getLogger("dexel.feeds").error(f"Error in FeedAddGitHubUserModal: {error}", exc_info=error)
+        try:
+            msg = "An error occurred while validating this GitHub user profile. Please verify the username and try again."
+            if not interaction.response.is_done():
+                await interaction.response.send_message(msg, ephemeral=True)
+            else:
+                await interaction.followup.send(msg, ephemeral=True)
+        except Exception:
+            pass
 
 
 class FeedChannelPickerView(BaseFeedView):
@@ -535,6 +610,7 @@ class FeedChannelPickerView(BaseFeedView):
         source_url: str = "",
         flair_filter: Optional[str] = None,
         custom_message: Optional[str] = None,
+        is_premium: bool = False,
     ):
         super().__init__(bot, author_id, guild)
         self.feed_type = feed_type
@@ -543,6 +619,7 @@ class FeedChannelPickerView(BaseFeedView):
         self.source_url = source_url or ""
         self.flair_filter = flair_filter
         self.custom_message = custom_message
+        self.is_premium = is_premium
         self.selected_channel_id: Optional[int] = None
         self.selected_role_id: Optional[int] = None
         self.build_components()
@@ -698,14 +775,14 @@ class FeedChannelPickerView(BaseFeedView):
             pass
 
         feeds = await db.get_guild_feed_subscriptions(self.guild.id)
-        hub_view = FeedMainDashboardView(self.bot, self.author_id, self.guild, feeds)
+        hub_view = FeedMainDashboardView(self.bot, self.author_id, self.guild, feeds, self.is_premium)
         await interaction.edit_original_response(view=hub_view)
 
     async def _on_cancel(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         db = await self.get_db()
         feeds = await db.get_guild_feed_subscriptions(self.guild.id) if db else []
-        hub_view = FeedMainDashboardView(self.bot, self.author_id, self.guild, feeds)
+        hub_view = FeedMainDashboardView(self.bot, self.author_id, self.guild, feeds, self.is_premium)
         await interaction.edit_original_response(view=hub_view)
 
 
@@ -716,9 +793,10 @@ class FeedChannelPickerView(BaseFeedView):
 class FeedDetailManageView(BaseFeedView):
     """Manage single feed: pause, delete, edit flair/template, test post, and toggle webhook."""
 
-    def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild, feed: Any):
+    def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild, feed: Any, is_premium: bool = False):
         super().__init__(bot, author_id, guild)
         self.feed = dict(feed)
+        self.is_premium = is_premium
         self.build_components()
 
     def _get_platform_info(self) -> Tuple[str, str, discord.Color]:
@@ -946,14 +1024,14 @@ class FeedDetailManageView(BaseFeedView):
         if db:
             await db.delete_feed_subscription(self.feed["id"])
             feeds = await db.get_guild_feed_subscriptions(self.guild.id)
-            hub_view = FeedMainDashboardView(self.bot, self.author_id, self.guild, feeds)
+            hub_view = FeedMainDashboardView(self.bot, self.author_id, self.guild, feeds, self.is_premium)
             await interaction.edit_original_response(view=hub_view)
 
     async def _on_back(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         db = await self.get_db()
         feeds = await db.get_guild_feed_subscriptions(self.guild.id) if db else []
-        hub_view = FeedMainDashboardView(self.bot, self.author_id, self.guild, feeds)
+        hub_view = FeedMainDashboardView(self.bot, self.author_id, self.guild, feeds, self.is_premium)
         await interaction.edit_original_response(view=hub_view)
 
 
@@ -1002,6 +1080,18 @@ class FeedEditConfigModal(discord.ui.Modal, title="Edit Feed Settings"):
 
         self.parent_view.build_components()
         await interaction.edit_original_response(view=self.parent_view)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        import logging
+        logging.getLogger("dexel.feeds").error(f"Error in FeedEditConfigModal: {error}", exc_info=error)
+        try:
+            msg = "An error occurred while updating feed settings. Please try again."
+            if not interaction.response.is_done():
+                await interaction.response.send_message(msg, ephemeral=True)
+            else:
+                await interaction.followup.send(msg, ephemeral=True)
+        except Exception:
+            pass
 
 
 async def setup(bot: commands.Bot) -> None:

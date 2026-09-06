@@ -37,10 +37,13 @@ class ServerInfoModal(discord.ui.Modal, title="Configure Server Info"):
             await interaction.response.send_message("This action must be performed in a server.", ephemeral=True)
             return
 
-        db = getattr(self.bot, "db_manager", None)
-        if not db and getattr(self.bot, "db_pool", None):
-            from utils.db import DatabaseManager
-            db = DatabaseManager(self.bot.db_pool)
+        if hasattr(self.bot, "get_db"):
+            db = await self.bot.get_db()
+        else:
+            db = getattr(self.bot, "db_manager", None)
+            if not db and getattr(self.bot, "supabase_db", None):
+                from utils.db import DatabaseManager
+                db = DatabaseManager(self.bot.supabase_db)
 
         if not db:
             await interaction.response.send_message("Database service unavailable.", ephemeral=True)
@@ -54,12 +57,28 @@ class ServerInfoModal(discord.ui.Modal, title="Configure Server Info"):
             view = await cog.build_server_layout_view(interaction.guild, user_id=interaction.user.id)
             await interaction.response.send_message("Server information updated successfully.", ephemeral=True)
             try:
-                if interaction.message:
+                if getattr(interaction, "message", None):
                     await interaction.message.edit(view=view)
             except discord.HTTPException:
                 pass
         else:
             await interaction.response.send_message("Server information updated successfully.", ephemeral=True)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        import logging
+        logging.getLogger("dexel.server").error(f"Error in ServerInfoModal: {error}", exc_info=error)
+        try:
+            err_view = create_v2_card_view(
+                title="Configuration Error",
+                description="An error occurred while saving server information. Please try again.",
+                accent_color=COLOR_DEFAULT,
+            )
+            if not interaction.response.is_done():
+                await interaction.response.send_message(view=err_view, ephemeral=True)
+            else:
+                await interaction.followup.send(view=err_view, ephemeral=True)
+        except Exception:
+            pass
 
 
 class ServerSubsystemSelect(discord.ui.Select):
@@ -95,7 +114,7 @@ class ServerSubsystemSelect(discord.ui.Select):
             discord.SelectOption(
                 label="AI Assistant Studio",
                 value="ai",
-                description="Configure dedicated AI response channel & system persona",
+                description="Configure dedicated AI response channel, BYOK providers & rules",
                 emoji="🧠",
             ),
             discord.SelectOption(
@@ -262,7 +281,7 @@ class ServerLayoutView(ModernV2LayoutView):
         transcribe_enabled: bool = True,
         user_id: Optional[int] = None,
         subsystems_data: Optional[Dict[str, Any]] = None,
-        timeout: float = 300.0,
+        timeout: float = 600.0,
     ):
         super().__init__(timeout=timeout)
         self.bot = bot
@@ -275,10 +294,12 @@ class ServerLayoutView(ModernV2LayoutView):
         self._build_layout()
 
     async def get_db(self) -> Any:
+        if hasattr(self.bot, "get_db"):
+            return await self.bot.get_db()
         db = getattr(self.bot, "db_manager", None)
-        if not db and getattr(self.bot, "db_pool", None):
+        if not db and getattr(self.bot, "supabase_db", None):
             from utils.db import DatabaseManager
-            db = DatabaseManager(self.bot.db_pool)
+            db = DatabaseManager(self.bot.supabase_db)
         return db
 
     def _build_layout(self) -> None:
@@ -490,10 +511,12 @@ class ServerCommands(commands.Cog):
         self.bot = bot
 
     async def get_db(self) -> Any:
+        if hasattr(self.bot, "get_db"):
+            return await self.bot.get_db()
         db = getattr(self.bot, "db_manager", None)
-        if not db and getattr(self.bot, "db_pool", None):
+        if not db and getattr(self.bot, "supabase_db", None):
             from utils.db import DatabaseManager
-            db = DatabaseManager(self.bot.db_pool)
+            db = DatabaseManager(self.bot.supabase_db)
         return db
 
     async def build_server_layout_view(
@@ -544,7 +567,7 @@ class ServerCommands(commands.Cog):
             try:
                 ai_cfg = await db.get_ai_config(guild.id)
                 if ai_cfg and ai_cfg.get("channel_id"):
-                    ai_status_str = f"<#{ai_cfg['channel_id']}> (`{ai_cfg.get('persona', 'butler')}`)"
+                    ai_status_str = f"<#{ai_cfg['channel_id']}> (`Active`)"
             except Exception:
                 pass
 

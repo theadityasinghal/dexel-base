@@ -10,6 +10,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 from utils.rate_limiter import command_cooldown
+import hyperparams
 
 from utils.db import DatabaseManager
 from utils.time_parser import (
@@ -18,7 +19,6 @@ from utils.time_parser import (
     get_user_zone,
     parse_time_input,
 )
-import hyperparams
 from utils.ui import (
     COLOR_DEFAULT,
     EMOJI_REPLY,
@@ -140,7 +140,7 @@ class ReminderListView(ModernV2LayoutView):
         page: int = 0,
         page_size: int = 4,
     ):
-        super().__init__(timeout=120)
+        super().__init__(timeout=600)
         self.bot = bot
         self.user_id = user_id
         self.user_name = user_name
@@ -366,13 +366,10 @@ class Reminders(commands.Cog):
         self.reminder_check_loop.cancel()
 
     # --- AUTOCOMPLETES ---
-    async def timezone_autocomplete(self, interaction: discord.Interaction, current: str) -> List[app_commands.Choice[str]]:
-        current_clean = current.strip().lower()
-        matches = [tz for tz in COMMON_TIMEZONES if current_clean in tz.lower()]
-        return [app_commands.Choice(name=tz, value=tz) for tz in matches[:25]]
-
     async def active_reminder_autocomplete(self, interaction: discord.Interaction, current: str) -> List[app_commands.Choice[int]]:
         db: DatabaseManager = getattr(self.bot, "db_manager", None)
+        if not db and getattr(self.bot, "supabase_db", None):
+            db = DatabaseManager(self.bot.supabase_db)
         if not db:
             return []
 
@@ -388,73 +385,13 @@ class Reminders(commands.Cog):
                 choices.append(app_commands.Choice(name=label, value=r_id))
         return choices[:25]
 
-    # --- TIMEZONE COMMANDS ---
-    timezone_group = app_commands.Group(name="timezone", description="Manage your personal timezone configuration")
-
-    @timezone_group.command(name="set", description="Configure your personal timezone for accurate reminder scheduling")
-    @command_cooldown(1, 3.0)
-    @app_commands.describe(timezone="Select or type your IANA timezone (e.g. America/New_York, Asia/Kolkata, UTC)")
-    @app_commands.autocomplete(timezone=timezone_autocomplete)
-    async def timezone_set(self, interaction: discord.Interaction, timezone: str) -> None:
-        await interaction.response.defer(ephemeral=True)
-        db: DatabaseManager = getattr(self.bot, "db_manager", None)
-        if not db:
-            await interaction.followup.send("Database service unavailable.", ephemeral=True)
-            return
-
-        clean_tz = timezone.strip()
-        if not validate_timezone(clean_tz):
-            await interaction.followup.send(
-                f"**[INVALID TIMEZONE]** `{clean_tz}` is not a recognized timezone.\n"
-                "Please choose from the autocomplete list or provide a valid IANA timezone (e.g. `America/New_York`, `Asia/Kolkata`, `UTC`).",
-                ephemeral=True,
-            )
-            return
-
-        await db.set_user_timezone(interaction.user.id, clean_tz)
-        user_tz = get_user_zone(clean_tz)
-        local_now = datetime.now(user_tz)
-
-        fields = [
-            ("Timezone Set To", f"`{clean_tz}`", True),
-            ("Current Local Time", f"`{local_now.strftime('%Y-%m-%d %H:%M:%S')}`", True),
-        ]
-        view = create_v2_card_view(
-            title="Timezone Configured",
-            description="All future absolute time inputs (such as `18:00` or `tomorrow 10am`) will now use this reference.",
-            fields=fields,
-            accent_color=COLOR_DEFAULT,
-        )
-        await interaction.followup.send(view=view, ephemeral=True)
-
-    @timezone_group.command(name="view", description="View your currently configured timezone and current local time")
-    @command_cooldown(1, 3.0)
-    async def timezone_view(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(ephemeral=True)
-        db: DatabaseManager = getattr(self.bot, "db_manager", None)
-        if not db:
-            await interaction.followup.send("Database service unavailable.", ephemeral=True)
-            return
-
-        tz_name = await db.get_user_timezone(interaction.user.id)
-        user_tz = get_user_zone(tz_name)
-        local_now = datetime.now(user_tz)
-
-        fields = [
-            ("Configured Timezone", f"`{tz_name}`", True),
-            ("Current Local Time", f"`{local_now.strftime('%Y-%m-%d %H:%M:%S')}`", True),
-            ("UTC Offset", f"`{local_now.strftime('%z')}`", True),
-        ]
-        view = create_v2_card_view(
-            title="Timezone Configuration",
-            description="To change your timezone, use `/timezone set`.",
-            fields=fields,
-            accent_color=COLOR_DEFAULT,
-        )
-        await interaction.followup.send(view=view, ephemeral=True)
-
     # --- REMINDER COMMANDS ---
-    remind_group = app_commands.Group(name="remind", description="Create, list, and manage your reminders")
+    remind_group = app_commands.Group(
+        name="remind",
+        description="Create, list, and manage your reminders",
+        allowed_contexts=app_commands.AppCommandContext(guild=True, dm_channel=True, private_channel=True),
+        allowed_installs=app_commands.AppInstallationType(guild=True, user=True),
+    )
 
     @remind_group.command(name="create", description="Schedule a new reminder")
     @command_cooldown(1, 3.0)
@@ -482,7 +419,8 @@ class Reminders(commands.Cog):
         channel: Optional[discord.TextChannel] = None,
         category: Optional[app_commands.Choice[str]] = None,
     ) -> None:
-        await interaction.response.defer()
+        from utils.decorators import should_be_ephemeral
+        await interaction.response.defer(ephemeral=should_be_ephemeral(interaction))
         db: DatabaseManager = getattr(self.bot, "db_manager", None)
         if not db:
             await interaction.followup.send("Database service unavailable.", ephemeral=True)
@@ -496,7 +434,7 @@ class Reminders(commands.Cog):
             await interaction.followup.send("**[ERROR]** Reminder message cannot exceed 1,000 characters.", ephemeral=True)
             return
 
-        # Check user active limit (defined in hyperparams.py)
+        # Check user active limit
         limit = hyperparams.REMINDERS_MAX_PER_USER
         active_count = await db.get_active_reminder_count(interaction.user.id)
 
@@ -520,7 +458,7 @@ class Reminders(commands.Cog):
                 "• **Clock Times**: `18:00`, `3:30pm`, `09:00` (schedules today or tomorrow)\n"
                 "• **Tomorrow**: `tomorrow 18:00`, `tomorrow 3pm`\n"
                 "• **Specific Dates**: `YYYY-MM-DD HH:MM` (e.g. `2026-08-25 15:30`)\n\n"
-                f"*(Your configured timezone: `{user_tz_name}`. Change with `/timezone set`)*",
+                f"*(Your configured timezone: `{user_tz_name}`. Change with `/settings`)*",
                 ephemeral=True,
             )
             return
@@ -568,7 +506,8 @@ class Reminders(commands.Cog):
     @remind_group.command(name="list", description="Open your interactive reminder dashboard")
     @command_cooldown(1, 3.0)
     async def remind_list(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        from utils.decorators import should_be_ephemeral
+        await interaction.response.defer(ephemeral=should_be_ephemeral(interaction))
         db: DatabaseManager = getattr(self.bot, "db_manager", None)
         if not db:
             await interaction.followup.send("Database service unavailable.", ephemeral=True)
@@ -591,7 +530,8 @@ class Reminders(commands.Cog):
     @app_commands.describe(reminder="Select the active reminder to cancel")
     @app_commands.autocomplete(reminder=active_reminder_autocomplete)
     async def remind_cancel(self, interaction: discord.Interaction, reminder: int) -> None:
-        await interaction.response.defer()
+        from utils.decorators import should_be_ephemeral
+        await interaction.response.defer(ephemeral=should_be_ephemeral(interaction))
         db: DatabaseManager = getattr(self.bot, "db_manager", None)
         if not db:
             await interaction.followup.send("Database service unavailable.", ephemeral=True)
@@ -624,22 +564,53 @@ class Reminders(commands.Cog):
             due_reminders = await db.get_active_reminders_due(now_utc)
 
             for r in due_reminders:
-                r_id = r["reminder_id"]
-                user_id = r["user_id"]
-                channel_id = r.get("channel_id")
-                message_text = r["message"]
-                category = r.get("category") or "general"
-                ends_at = r["ends_at"]
-                if ends_at.tzinfo is None:
-                    ends_at = ends_at.replace(tzinfo=timezone.utc)
-                original_ts = int(ends_at.timestamp())
+                try:
+                    r_id = r["reminder_id"]
+                    user_id = r["user_id"]
+                    channel_id = r.get("channel_id")
+                    message_text = r["message"]
+                    category = r.get("category") or "general"
+                    ends_at = r["ends_at"]
+                    if ends_at.tzinfo is None:
+                        ends_at = ends_at.replace(tzinfo=timezone.utc)
+                    original_ts = int(ends_at.timestamp())
 
-                # Step A: Target Channel delivery (if configured)
-                if channel_id:
+                    # Fallback Delivery Pipeline
+                    # Always deliver to user inbox
                     try:
-                        target_channel = self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
-                        if isinstance(target_channel, discord.abc.Messageable):
-                            alert_view = ReminderAlertView(
+                        await db.add_inbox_message(
+                            user_id=user_id,
+                            title=f"Reminder: {category.title()}",
+                            content=f"**Message**: {message_text}\n*Originally scheduled for <t:{original_ts}:F>*",
+                        )
+                    except Exception as inbox_err:
+                        logger.error(f"Failed to record reminder #{r_id} in inbox: {inbox_err}")
+
+                    # Step A: Target Channel delivery (if configured)
+                    if channel_id:
+                        try:
+                            target_channel = self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
+                            if isinstance(target_channel, discord.abc.Messageable):
+                                alert_view = ReminderAlertView(
+                                    bot=self.bot,
+                                    reminder_id=r_id,
+                                    user_id=user_id,
+                                    category=category,
+                                    message_text=message_text,
+                                    original_ts=original_ts,
+                                )
+                                await target_channel.send(
+                                    content=f"<@{user_id}>",
+                                    view=alert_view,
+                                )
+                        except Exception as ch_err:
+                            logger.debug(f"Channel delivery failed for reminder #{r_id} in channel {channel_id}: {ch_err}")
+
+                    # Step B: Direct Message delivery
+                    try:
+                        target_user = self.bot.get_user(user_id) or await self.bot.fetch_user(user_id)
+                        if target_user:
+                            dm_view = ReminderAlertView(
                                 bot=self.bot,
                                 reminder_id=r_id,
                                 user_id=user_id,
@@ -647,32 +618,15 @@ class Reminders(commands.Cog):
                                 message_text=message_text,
                                 original_ts=original_ts,
                             )
-                            await target_channel.send(
-                                content=f"<@{user_id}>",
-                                view=alert_view,
-                            )
-                    except Exception as ch_err:
-                        logger.debug(f"Channel delivery failed for reminder #{r_id} in channel {channel_id}: {ch_err}")
+                            await target_user.send(view=dm_view)
+                    except Exception as dm_err:
+                        logger.debug(f"DM delivery failed for reminder #{r_id} to user {user_id}: {dm_err}")
 
-                # Step B: Direct Message delivery
-                try:
-                    target_user = self.bot.get_user(user_id) or await self.bot.fetch_user(user_id)
-                    if target_user:
-                        dm_view = ReminderAlertView(
-                            bot=self.bot,
-                            reminder_id=r_id,
-                            user_id=user_id,
-                            category=category,
-                            message_text=message_text,
-                            original_ts=original_ts,
-                        )
-                        await target_user.send(view=dm_view)
-                except Exception as dm_err:
-                    logger.debug(f"DM delivery failed for reminder #{r_id} to user {user_id}: {dm_err}")
-
-                # State Update: Mark reminder as completed
-                await db.update_reminder_status(r_id, "completed")
-                logger.info(f"Reminder #{r_id} marked completed.")
+                    # State Update: Mark reminder as completed
+                    await db.update_reminder_status(r_id, "completed")
+                    logger.info(f"Reminder #{r_id} marked completed.")
+                except Exception as r_err:
+                    logger.error(f"Error processing due reminder #{r.get('reminder_id', 'unknown')}: {r_err}", exc_info=True)
 
         except Exception as e:
             logger.error(f"Error in reminder_check_loop: {e}", exc_info=True)

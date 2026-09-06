@@ -123,6 +123,8 @@ class Transcribe(commands.Cog):
         self.ctx_menu = app_commands.ContextMenu(
             name="Transcribe Audio",
             callback=self.transcribe_context_menu,
+            allowed_contexts=app_commands.AppCommandContext(guild=True, dm_channel=True, private_channel=True),
+            allowed_installs=app_commands.AppInstallationType(guild=True, user=True),
         )
         self.bot.tree.add_command(self.ctx_menu)
 
@@ -130,6 +132,8 @@ class Transcribe(commands.Cog):
         self.bot.tree.remove_command(self.ctx_menu.name, type=self.ctx_menu.type)
 
     async def _get_db(self):
+        if hasattr(self.bot, "get_db"):
+            return await self.bot.get_db()
         return getattr(self.bot, "db_manager", None)
 
     @commands.Cog.listener()
@@ -144,6 +148,13 @@ class Transcribe(commands.Cog):
 
         # Check guild configuration if inside a server
         if message.guild:
+            bot_member = message.guild.me or message.guild.get_member(self.bot.user.id)
+            if bot_member and hasattr(message.channel, "permissions_for"):
+                perms = message.channel.permissions_for(bot_member)
+                can_send = perms.send_messages_in_threads if isinstance(message.channel, discord.Thread) else perms.send_messages
+                if not (perms.view_channel and can_send and perms.embed_links):
+                    return
+
             db = await self._get_db()
             if db:
                 enabled = await db.get_guild_transcribe_setting(message.guild.id)
@@ -191,7 +202,11 @@ class Transcribe(commands.Cog):
             )
 
             try:
-                await message.reply(view=view, mention_author=False)
+                await message.channel.send(
+                    view=view,
+                    reference=message.to_reference(fail_if_not_exists=False),
+                    mention_author=False,
+                )
             except discord.HTTPException as err:
                 logger.warning(f"Could not send transcription reply: {err}")
 
@@ -222,7 +237,8 @@ class Transcribe(commands.Cog):
             )
             return
 
-        await interaction.response.defer(thinking=True)
+        from utils.decorators import should_be_ephemeral
+        await interaction.response.defer(thinking=True, ephemeral=should_be_ephemeral(interaction))
 
         try:
             audio_bytes = await file.read()

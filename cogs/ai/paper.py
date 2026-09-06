@@ -1,5 +1,6 @@
 import asyncio
 from dataclasses import dataclass, field
+import logging
 import re
 from typing import Dict, List, Optional, Any, Tuple
 from urllib.parse import quote, urlencode
@@ -14,6 +15,8 @@ from utils.rate_limiter import ai_cooldown
 from utils.llm import LLMHelper
 from utils.ui import COLOR_DEFAULT, ModernV2LayoutView, create_v2_card_view
 
+logger = logging.getLogger("dexel.paper")
+
 # Category Color Mapping for Discord Embeds/Cards
 CATEGORY_COLORS: Dict[str, discord.Color] = {
     "cs": discord.Color.from_rgb(138, 43, 226),       # Purple (Computer Science / AI)
@@ -23,7 +26,7 @@ CATEGORY_COLORS: Dict[str, discord.Color] = {
     "quant-ph": discord.Color.from_rgb(6, 182, 212),  # Cyan (Quantum Physics)
     "q-bio": discord.Color.from_rgb(16, 185, 129),    # Emerald (Quantitative Biology)
     "q-fin": discord.Color.from_rgb(234, 179, 8),     # Gold (Quantitative Finance)
-    "econ": discord.Color.from_rgb(234, 179, 8),      # Gold (arXiv econ category)
+    "econ": discord.Color.from_rgb(234, 179, 8),      # Gold (Economics)
 }
 
 ARXIV_ID_REGEX = re.compile(
@@ -106,6 +109,16 @@ class PaperAskModal(discord.ui.Modal):
         )
         await interaction.followup.send(view=view)
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        logger.error(f"Error in PaperAskModal: {error}", exc_info=error)
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("An error occurred while answering your question about the paper.", ephemeral=True)
+            else:
+                await interaction.followup.send("An error occurred while answering your question about the paper.", ephemeral=True)
+        except Exception:
+            pass
+
 
 class PaperSelect(discord.ui.Select):
     """Dropdown menu to switch between multiple search results."""
@@ -138,7 +151,7 @@ class PaperView(ModernV2LayoutView):
         llm: LLMHelper,
         author_id: int,
         current_index: int = 0,
-        timeout: float = 300.0,
+        timeout: float = 600.0,
     ):
         super().__init__(timeout=timeout)
         self.papers = papers
@@ -579,7 +592,8 @@ class Paper(commands.Cog):
     @ai_cooldown(user_rate=1, user_per=2.0)
     @app_commands.describe(query="arXiv ID, URL, or paper title / topic to search")
     async def paper(self, interaction: discord.Interaction, query: str) -> None:
-        await interaction.response.defer()
+        from utils.decorators import should_be_ephemeral
+        await interaction.response.defer(ephemeral=should_be_ephemeral(interaction))
 
         try:
             papers = await self._fetch_papers(query, max_results=5)

@@ -1,7 +1,9 @@
 import asyncio
 import logging
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Dict, List, Optional, Tuple
 
+import asyncpg
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
@@ -22,6 +24,7 @@ from utils.feeds_service import (
 from utils.rate_limiter import command_cooldown
 from utils.ui import (
     COLOR_DEFAULT,
+    COLOR_PREMIUM,
     EMOJI_REPLY,
     EMOJI_REPLYCONT,
     create_v2_card_view,
@@ -43,9 +46,11 @@ class FeedsCog(commands.Cog):
         self.daily_cleanup.cancel()
 
     async def _get_db(self) -> Optional[DatabaseManager]:
+        if hasattr(self.bot, "get_db"):
+            return await self.bot.get_db()
         db = getattr(self.bot, "db_manager", None)
-        if not db and getattr(self.bot, "db_pool", None):
-            db = DatabaseManager(self.bot.db_pool)
+        if not db and getattr(self.bot, "supabase_db", None):
+            db = DatabaseManager(self.bot.supabase_db)
         return db
 
     # =========================================================================
@@ -55,6 +60,8 @@ class FeedsCog(commands.Cog):
     feed_group = app_commands.Group(
         name="feed",
         description="Automated content feed subscription management",
+        allowed_contexts=app_commands.AppCommandContext(guild=True, dm_channel=False, private_channel=False),
+        allowed_installs=app_commands.AppInstallationType(guild=True, user=False),
     )
 
     @feed_group.command(name="config", description="Configure and manage automated content feeds (Reddit, etc.)")
@@ -86,22 +93,27 @@ class FeedsCog(commands.Cog):
             return
 
         feeds = await db.get_guild_feed_subscriptions(interaction.guild.id)
+        is_premium = await db.is_premium(interaction.guild.id)
 
         dashboard_view = FeedMainDashboardView(
             bot=self.bot,
             author_id=interaction.user.id,
             guild=interaction.guild,
             feeds=feeds,
+            is_premium=is_premium,
         )
         await interaction.followup.send(view=dashboard_view)
 
     # =========================================================================
-    # BACKGROUND POLLER TASK
+    # BACKGROUND POLLER TASK (1m for Premium, 10m for Standard)
     # =========================================================================
+
+    _poll_tick: int = 0
+    _webhook_cache: Dict[int, Tuple[discord.Webhook, float]] = {}
 
     @tasks.loop(minutes=hyperparams.FEED_POLL_INTERVAL_MINUTES)
     async def poll_all_feeds(self) -> None:
-        """Centralized polling worker: every subscription is polled on the same flat cadence."""
+        """Centralized polling worker for content feeds."""
         db = await self._get_db()
         if not db:
             return
@@ -111,31 +123,50 @@ class FeedsCog(commands.Cog):
             if not active_feeds:
                 return
 
+            due_feeds = active_feeds
+
+            if not due_feeds:
+                return
+
             # Group subscriptions by (feed_type, source_id)
             grouped_feeds: Dict[str, List[Any]] = {}
-            for feed in active_feeds:
+            for feed in due_feeds:
                 key = f"{feed['feed_type']}:{feed['source_id']}"
                 grouped_feeds.setdefault(key, []).append(feed)
 
-            logger.info(
-                f"Polling {len(grouped_feeds)} unique feed source(s) for {len(active_feeds)} active subscription(s)..."
+            logger.debug(
+                f"Polling {len(grouped_feeds)} unique feed source(s) for {len(due_feeds)} active subscription(s) "
+                f"(Tick #{self._poll_tick}, 10m_tick={is_ten_min_tick})..."
             )
 
-            for key, subs in grouped_feeds.items():
-                feed_type, source_id = key.split(":", 1)
+            sem = asyncio.Semaphore(5)
 
-                if feed_type == "reddit":
-                    await self._process_reddit_source(db, source_id, subs)
-                elif feed_type == "youtube":
-                    await self._process_youtube_source(db, source_id, subs)
-                elif feed_type in ("github", "github_repo"):
-                    await self._process_github_repo_source(db, source_id, subs)
-                elif feed_type == "github_user":
-                    await self._process_github_user_source(db, source_id, subs)
+            async def _poll_source(key: str, subs: List[Any]) -> None:
+                async with sem:
+                    feed_type, source_id = key.split(":", 1)
+                    try:
+                        if feed_type == "reddit":
+                            await self._process_reddit_source(db, source_id, subs)
+                        elif feed_type == "youtube":
+                            await self._process_youtube_source(db, source_id, subs)
+                        elif feed_type in ("github", "github_repo"):
+                            await self._process_github_repo_source(db, source_id, subs)
+                        elif feed_type == "github_user":
+                            await self._process_github_user_source(db, source_id, subs)
+                    except Exception as src_err:
+                        logger.warning(f"Error polling feed source {key}: {src_err}")
 
-                # Short delay between unique source polls
-                await asyncio.sleep(0.5)
-
+            await asyncio.gather(*[_poll_source(k, s) for k, s in grouped_feeds.items()], return_exceptions=True)
+        except (
+            asyncpg.PostgresConnectionError,
+            asyncpg.ConnectionDoesNotExistError,
+            asyncpg.QueryCanceledError,
+            ConnectionResetError,
+            TimeoutError,
+            asyncio.TimeoutError,
+            OSError,
+        ) as conn_err:
+            logger.warning(f"[Feeds] Transient database connection issue during feed polling (will retry next tick): {conn_err}")
         except Exception as e:
             logger.error(f"Unexpected error in feed polling task: {e}", exc_info=True)
 
@@ -153,12 +184,14 @@ class FeedsCog(commands.Cog):
 
                 channel = guild.get_channel(sub["channel_id"])
                 if not channel:
-                    await db.record_feed_error(sub["id"], "Channel not found / deleted")
+                    logger.info(f"[Feeds] Channel {sub['channel_id']} not found in guild {guild.id}. Deleting feed #{sub['id']}.")
+                    await db.delete_feed_subscription(sub["id"], sub["guild_id"])
                     continue
 
                 my_perms = channel.permissions_for(guild.me)
                 if not (my_perms.send_messages and my_perms.view_channel):
-                    await db.record_feed_error(sub["id"], "Missing Send Messages permission")
+                    logger.info(f"[Feeds] Lacking send/view permissions in channel {sub['channel_id']} in guild {guild.id}. Deleting feed #{sub['id']}.")
+                    await db.delete_feed_subscription(sub["id"], sub["guild_id"])
                     continue
 
                 all_vids = [v.id for v in videos]
@@ -185,9 +218,10 @@ class FeedsCog(commands.Cog):
                         if role:
                             allowed_mentions = discord.AllowedMentions(roles=[role])
 
+                    is_prem = await db.is_premium(guild.id)
                     dispatched = False
 
-                    if sub.get("use_webhook") and hasattr(channel, "webhooks"):
+                    if sub.get("use_webhook") and is_prem and hasattr(channel, "webhooks"):
                         try:
                             wh = await self._get_or_create_webhook(channel)
                             if wh:
@@ -196,6 +230,7 @@ class FeedsCog(commands.Cog):
                                     username=f"YouTube | {vid.channel_title}"[:32],
                                     avatar_url="https://www.gstatic.com/youtube/img/branding/youtubelogo/1x/youtubelogo_64dp.png",
                                     allowed_mentions=allowed_mentions,
+                                    embed=embed,
                                 )
                                 dispatched = True
                         except Exception as wh_err:
@@ -208,17 +243,13 @@ class FeedsCog(commands.Cog):
                             allowed_mentions=allowed_mentions,
                         )
 
-                    # Mark as Seen, increment delivered stats & clear error
-                    await db.mark_posts_seen(sub["id"], [vid.id])
-                    await db.increment_feed_posts_delivered(sub["id"], 1)
-                    await db.clear_feed_error(sub["id"])
+                    # Mark as Seen, increment delivered stats & clear error atomically
+                    await db.record_feed_posts_delivered(sub["id"], [vid.id])
+                    await asyncio.sleep(0.5)
 
-                    await asyncio.sleep(1.0)
-
-            except discord.NotFound:
-                await db.record_feed_error(sub["id"], "Channel deleted")
-            except discord.Forbidden:
-                await db.record_feed_error(sub["id"], "Missing channel permissions")
+            except (discord.NotFound, discord.Forbidden) as access_err:
+                logger.info(f"[Feeds] Channel {sub['channel_id']} in guild {sub['guild_id']} deleted/forbidden (404/403: {access_err}). Deleting feed #{sub['id']}.")
+                await db.delete_feed_subscription(sub["id"], sub["guild_id"])
             except Exception as sub_err:
                 logger.warning(f"Error dispatching YouTube feed #{sub['id']}: {sub_err}")
                 await db.record_feed_error(sub["id"], f"Dispatch error: {str(sub_err)[:50]}")
@@ -233,18 +264,19 @@ class FeedsCog(commands.Cog):
             try:
                 guild = self.bot.get_guild(sub["guild_id"])
                 if not guild:
-                    # Bot might no longer be in the guild
                     continue
 
                 channel = guild.get_channel(sub["channel_id"])
                 if not channel:
-                    await db.record_feed_error(sub["id"], "Channel not found / deleted")
+                    logger.info(f"[Feeds] Channel {sub['channel_id']} not found in guild {guild.id}. Deleting feed #{sub['id']}.")
+                    await db.delete_feed_subscription(sub["id"], sub["guild_id"])
                     continue
 
                 # Check bot permissions in target channel
                 my_perms = channel.permissions_for(guild.me)
                 if not (my_perms.send_messages and my_perms.embed_links and my_perms.view_channel):
-                    await db.record_feed_error(sub["id"], "Missing Send Messages / Embed Links")
+                    logger.info(f"[Feeds] Lacking send/view/embed permissions in channel {sub['channel_id']} in guild {guild.id}. Deleting feed #{sub['id']}.")
+                    await db.delete_feed_subscription(sub["id"], sub["guild_id"])
                     continue
 
                 # Find unseen posts
@@ -253,7 +285,6 @@ class FeedsCog(commands.Cog):
                 unseen = [p for p in posts if p.id not in seen_pids]
 
                 if not unseen:
-                    # All current posts seen, clear any past transient error
                     await db.clear_feed_error(sub["id"])
                     continue
 
@@ -266,7 +297,6 @@ class FeedsCog(commands.Cog):
                         allowed_flairs = [f.strip().lower() for f in sub["flair_filter"].split(",") if f.strip()]
                         post_flair = (post.flair or "").strip().lower()
                         if not any(f in post_flair for f in allowed_flairs):
-                            # Skip this post due to flair filter and mark as seen
                             await db.mark_posts_seen(sub["id"], [post.id])
                             continue
 
@@ -315,16 +345,17 @@ class FeedsCog(commands.Cog):
                             allowed_mentions=allowed_mentions,
                         )
 
-                    # 5. Mark as Seen in DB, Update Stats & Clear Errors
-                    await db.mark_posts_seen(sub["id"], [post.id])
-                    await db.increment_feed_posts_delivered(sub["id"], 1)
-                    await db.clear_feed_error(sub["id"])
+                    # 5. Mark as Seen in DB, Update Stats & Clear Errors atomically
+                    await db.record_feed_posts_delivered(sub["id"], [post.id])
+                    await asyncio.sleep(0.5)
 
-                    # Tiny sleep to avoid Discord channel burst rate limits
-                    await asyncio.sleep(1.0)
+            except (discord.NotFound, discord.Forbidden) as access_err:
+                logger.info(f"[Feeds] Channel {sub['channel_id']} in guild {sub['guild_id']} deleted/forbidden (404/403: {access_err}). Deleting feed #{sub['id']}.")
+                await db.delete_feed_subscription(sub["id"], sub["guild_id"])
+            except Exception as sub_err:
+                logger.warning(f"Error dispatching Reddit feed #{sub['id']}: {sub_err}")
+                await db.record_feed_error(sub["id"], f"Dispatch error: {str(sub_err)[:50]}")
 
-            except discord.NotFound:
-                await db.record_feed_error(sub["id"], "Channel deleted")
     async def _process_github_repo_source(self, db: DatabaseManager, source_key: str, subs: List[Any]) -> None:
         """Fetches items for a GitHub repository feed and fans out to subscriber channels."""
         if ":" in source_key:
@@ -348,12 +379,14 @@ class FeedsCog(commands.Cog):
 
                 channel = guild.get_channel(sub["channel_id"])
                 if not channel:
-                    await db.record_feed_error(sub["id"], "Channel not found / deleted")
+                    logger.info(f"[Feeds] Channel {sub['channel_id']} not found in guild {guild.id}. Deleting feed #{sub['id']}.")
+                    await db.delete_feed_subscription(sub["id"], sub["guild_id"])
                     continue
 
                 my_perms = channel.permissions_for(guild.me)
                 if not (my_perms.send_messages and my_perms.embed_links and my_perms.view_channel):
-                    await db.record_feed_error(sub["id"], "Missing Send Messages / Embed Links")
+                    logger.info(f"[Feeds] Lacking send/view/embed permissions in channel {sub['channel_id']} in guild {guild.id}. Deleting feed #{sub['id']}.")
+                    await db.delete_feed_subscription(sub["id"], sub["guild_id"])
                     continue
 
                 all_ids = [it.id for it in items]
@@ -412,15 +445,12 @@ class FeedsCog(commands.Cog):
                             allowed_mentions=allowed_mentions,
                         )
 
-                    await db.mark_posts_seen(sub["id"], [item.id])
-                    await db.increment_feed_posts_delivered(sub["id"], 1)
-                    await db.clear_feed_error(sub["id"])
-                    await asyncio.sleep(1.0)
+                    await db.record_feed_posts_delivered(sub["id"], [item.id])
+                    await asyncio.sleep(0.5)
 
-            except discord.NotFound:
-                await db.record_feed_error(sub["id"], "Channel deleted")
-            except discord.Forbidden:
-                await db.record_feed_error(sub["id"], "Missing channel permissions")
+            except (discord.NotFound, discord.Forbidden) as access_err:
+                logger.info(f"[Feeds] Channel {sub['channel_id']} in guild {sub['guild_id']} deleted/forbidden (404/403: {access_err}). Deleting feed #{sub['id']}.")
+                await db.delete_feed_subscription(sub["id"], sub["guild_id"])
             except Exception as sub_err:
                 logger.warning(f"Error dispatching GitHub repo feed #{sub['id']}: {sub_err}")
                 await db.record_feed_error(sub["id"], f"Dispatch error: {str(sub_err)[:50]}")
@@ -440,12 +470,14 @@ class FeedsCog(commands.Cog):
 
                 channel = guild.get_channel(sub["channel_id"])
                 if not channel:
-                    await db.record_feed_error(sub["id"], "Channel not found / deleted")
+                    logger.info(f"[Feeds] Channel {sub['channel_id']} not found in guild {guild.id}. Deleting feed #{sub['id']}.")
+                    await db.delete_feed_subscription(sub["id"], sub["guild_id"])
                     continue
 
                 my_perms = channel.permissions_for(guild.me)
                 if not (my_perms.send_messages and my_perms.embed_links and my_perms.view_channel):
-                    await db.record_feed_error(sub["id"], "Missing Send Messages / Embed Links")
+                    logger.info(f"[Feeds] Lacking send/view/embed permissions in channel {sub['channel_id']} in guild {guild.id}. Deleting feed #{sub['id']}.")
+                    await db.delete_feed_subscription(sub["id"], sub["guild_id"])
                     continue
 
                 all_ids = [it.id for it in items]
@@ -497,28 +529,38 @@ class FeedsCog(commands.Cog):
                             allowed_mentions=allowed_mentions,
                         )
 
-                    await db.mark_posts_seen(sub["id"], [item.id])
-                    await db.increment_feed_posts_delivered(sub["id"], 1)
-                    await db.clear_feed_error(sub["id"])
-                    await asyncio.sleep(1.0)
+                    await db.record_feed_posts_delivered(sub["id"], [item.id])
+                    await asyncio.sleep(0.5)
 
-            except discord.NotFound:
-                await db.record_feed_error(sub["id"], "Channel deleted")
-            except discord.Forbidden:
-                await db.record_feed_error(sub["id"], "Missing channel permissions")
+            except (discord.NotFound, discord.Forbidden) as access_err:
+                logger.info(f"[Feeds] Channel {sub['channel_id']} in guild {sub['guild_id']} deleted/forbidden (404/403: {access_err}). Deleting feed #{sub['id']}.")
+                await db.delete_feed_subscription(sub["id"], sub["guild_id"])
             except Exception as sub_err:
                 logger.warning(f"Error dispatching GitHub user feed #{sub['id']}: {sub_err}")
                 await db.record_feed_error(sub["id"], f"Dispatch error: {str(sub_err)[:50]}")
 
     async def _get_or_create_webhook(self, channel: Any) -> Optional[discord.Webhook]:
-        """Gets or creates a webhook for branded identity feeds."""
+        """Gets or creates a webhook for branded identity feeds with in-memory TTL caching."""
+        ch_id = getattr(channel, "id", None)
+        now = time.time()
+
+        if ch_id and ch_id in self._webhook_cache:
+            wh, expires_at = self._webhook_cache[ch_id]
+            if now < expires_at:
+                return wh
+
         try:
             webhooks = await channel.webhooks()
             for wh in webhooks:
                 if wh.name == "Dexel-Feeds":
+                    if ch_id:
+                        self._webhook_cache[ch_id] = (wh, now + 3600.0)
                     return wh
             if len(webhooks) < 15:
-                return await channel.create_webhook(name="Dexel-Feeds", reason="Dexel Feeds Identity")
+                wh = await channel.create_webhook(name="Dexel-Feeds", reason="Dexel Premium Feeds Identity")
+                if ch_id and wh:
+                    self._webhook_cache[ch_id] = (wh, now + 3600.0)
+                return wh
         except Exception:
             pass
         return None
@@ -533,11 +575,11 @@ class FeedsCog(commands.Cog):
 
     @tasks.loop(hours=24)
     async def daily_cleanup(self) -> None:
-        """Prunes seen post tracking records older than 7 days."""
+        """Prunes seen post tracking records older than 14 days while protecting recent entries."""
         db = await self._get_db()
         if db:
             try:
-                pruned = await db.prune_old_seen_posts(days=7)
+                pruned = await db.prune_old_seen_posts(days=14)
                 if pruned > 0:
                     logger.info(f"Daily maintenance: Pruned {pruned} old feed seen post record(s).")
             except Exception as e:

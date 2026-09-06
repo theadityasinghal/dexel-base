@@ -4,24 +4,29 @@ import io
 import math
 import random
 import logging
+import asyncio
 from collections import Counter
 from datetime import datetime, date, timedelta, timezone
 from typing import Optional, List, Dict, Any, Tuple
 
+import asyncpg
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
 import matplotlib
 matplotlib.use("Agg")  # Non-interactive backend for server rendering
-import matplotlib.pyplot as plt
+from matplotlib.figure import Figure
 
+import hyperparams
 from utils.activity_cache import activity_cache, point_weight
 from utils.decorators import require_bot_in_guild
+from utils.image_generator import ImageGenerator, LeaderboardEntry
 from utils.rate_limiter import command_cooldown
 from utils.ui import (
     COLOR_DEFAULT,
     ModernV2LayoutView,
+    create_card,
     create_v2_card_view,
     EMOJI_REPLY,
     EMOJI_REPLYCONT,
@@ -30,44 +35,135 @@ from utils.ui import (
 logger = logging.getLogger("dexel.activity")
 
 
+def _render_activity_chart(
+    target_name: str,
+    target_rolling: List[float],
+    comp_name: Optional[str],
+    comp_rolling: Optional[List[float]],
+    role_object_data: List[Tuple[int, Optional[discord.Role]]],
+) -> io.BytesIO:
+    """Synchronous CPU-bound Matplotlib chart generation executed in worker thread."""
+    fig = Figure(figsize=(8, 4), dpi=100)
+    ax = fig.add_subplot(111)
+
+    x_values = list(range(len(target_rolling)))
+    ax.plot(
+        x_values,
+        target_rolling,
+        '-',
+        label=target_name,
+        color=(0.0, 0.0, 0.0),
+    )
+
+    if comp_name and comp_rolling:
+        x_values_comp = list(range(len(comp_rolling)))
+        ax.plot(
+            x_values_comp,
+            comp_rolling,
+            '--',
+            label=comp_name,
+            color=(0.2, 0.2, 0.8),
+        )
+        fig.legend(loc="upper left")
+
+    all_points = target_rolling + (comp_rolling or [])
+    max_points = max(all_points) if all_points else 0.0
+
+    MINOR_AXIS_STOP = 50
+    if role_object_data:
+        graph_height = max([
+            role_object_data[-1][0] + MINOR_AXIS_STOP,
+            math.ceil((max_points + 1) / MINOR_AXIS_STOP) * MINOR_AXIS_STOP
+        ])
+    else:
+        graph_height = math.ceil((max_points + 1) / MINOR_AXIS_STOP) * MINOR_AXIS_STOP
+
+    max_x = max(len(target_rolling), len(comp_rolling) if comp_rolling else 0)
+    if max_x <= 0:
+        max_x = 1
+    if graph_height <= 0:
+        graph_height = 50
+
+    ax.axis([0, max_x, 0, graph_height])
+    ax.axis('off')
+    ax.grid(True)
+
+    # Draw colored horizontal tier bands (axhspan)
+    for zorder, tier in zip(
+        range(-100, -100 + (len(role_object_data) * 2), 2),
+        role_object_data
+    ):
+        tier_req = tier[0]
+        tier_role = tier[1]
+        role_hex = f"{tier_role.color.value or 0xffffff:0>6X}" if (tier_role and getattr(tier_role, "color", None) is not None) else "FFFFFF"
+        rgb = tuple(int(role_hex[x:x+2], 16) / 255 for x in (0, 2, 4))
+
+        ax.axhspan(
+            tier_req,
+            graph_height,
+            facecolor=rgb,
+            zorder=zorder,
+        )
+        ax.axhspan(
+            tier_req,
+            tier_req + 1,
+            facecolor="#000000",
+            zorder=zorder + 1,
+        )
+
+    fig.tight_layout()
+
+    buf = io.BytesIO()
+    fig.savefig(
+        buf,
+        bbox_inches='tight',
+        pad_inches=0,
+        format='png',
+    )
+    buf.seek(0)
+    return buf
+
+
 class LeaderboardPaginator(ModernV2LayoutView):
-    """Components V2 Interactive paginator view for activity leaderboard."""
+    """Components V2 Interactive paginator view for activity leaderboard with rendered image cards."""
 
     def __init__(
         self,
-        items: List[str],
+        guild: discord.Guild,
+        raw_data: List[Tuple[int, Dict[str, Any], float]],
         author_id: int,
         per_page: int = 10,
         title: str = "Activity Leaderboard",
+        window_days: int = 7,
+        source_mode: str = "combined",
         caller_rank_str: str = "Unranked",
-        caller_score: float = 0.0
+        caller_score: float = 0.0,
     ):
-        super().__init__(timeout=120)
-        self.items = items
+        super().__init__(timeout=600.0)
+        self.guild = guild
+        self.raw_data = raw_data
         self.author_id = author_id
         self.per_page = per_page
         self.title = title
+        self.window_days = window_days
+        self.source_mode = source_mode
         self.caller_rank_str = caller_rank_str
         self.caller_score = caller_score
         self.current_page = 0
-        self.total_pages = math.ceil(len(items) / per_page) if items else 1
+        self.total_pages = max(1, math.ceil(len(raw_data) / per_page)) if raw_data else 1
+        self.image_gen = ImageGenerator()
         self._build_layout()
 
-    def _build_layout(self):
+    def _build_layout(self) -> None:
         self.clear_items()
         container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-        container.add_item(discord.ui.TextDisplay(f"### 📊 {self.title}"))
-        container.add_item(discord.ui.Separator(visible=True))
 
-        start_idx = self.current_page * self.per_page
-        end_idx = start_idx + self.per_page
-        page_items = self.items[start_idx:end_idx]
-
-        if not page_items:
-            container.add_item(discord.ui.TextDisplay("*No activity recorded for this timeframe.*"))
-        else:
-            container.add_item(discord.ui.TextDisplay("\n".join(page_items)))
-
+        # Image Card MediaGallery
+        container.add_item(
+            discord.ui.MediaGallery(
+                discord.MediaGalleryItem("attachment://activity_leaderboard.png")
+            )
+        )
         container.add_item(discord.ui.Separator(visible=True))
 
         # Nav Row inside container
@@ -82,7 +178,7 @@ class LeaderboardPaginator(ModernV2LayoutView):
         nav_row.add_item(prev_btn)
 
         page_btn = discord.ui.Button(
-            label=f"{self.current_page + 1} / {self.total_pages}",
+            label=f"Page {self.current_page + 1} / {self.total_pages}",
             style=discord.ButtonStyle.secondary,
             disabled=True,
             custom_id="lb_count",
@@ -99,22 +195,94 @@ class LeaderboardPaginator(ModernV2LayoutView):
         nav_row.add_item(next_btn)
 
         container.add_item(nav_row)
-        container.add_item(discord.ui.Separator(visible=True))
-        container.add_item(discord.ui.TextDisplay(f"-# Your Position: {self.caller_rank_str} ({self.caller_score:,.0f} pts)"))
-
         self.add_item(container)
 
-    async def _on_prev(self, interaction: discord.Interaction):
+    async def render_current_page(self) -> io.BytesIO:
+        start_idx = self.current_page * self.per_page
+        end_idx = start_idx + self.per_page
+        page_slice = self.raw_data[start_idx:end_idx]
+
+        max_score = self.raw_data[0][2] if self.raw_data else 1.0
+        if max_score <= 0:
+            max_score = 1.0
+
+        entries: List[LeaderboardEntry] = []
+
+        async def fetch_avatar(member: Optional[discord.Member]) -> Optional[bytes]:
+            if not member:
+                return None
+            try:
+                return await member.display_avatar.with_format("png").with_size(64).read()
+            except Exception:
+                try:
+                    return await member.display_avatar.read()
+                except Exception:
+                    return None
+
+        members = [self.guild.get_member(uid) for uid, _, _ in page_slice]
+        avatars = await asyncio.gather(*[fetch_avatar(m) for m in members])
+
+        for rank_offset, ((uid, bd, score), member, av_bytes) in enumerate(zip(page_slice, members, avatars), start=start_idx + 1):
+            name = member.display_name if member else f"User {uid}"
+            msg_pts = bd.get("message", 0.0)
+            vc_pts = bd.get("voice", 0.0)
+
+            if self.source_mode == "text":
+                sec_metric = f"{msg_pts:,.0f} text pts"
+            elif self.source_mode == "voice":
+                sec_metric = f"{vc_pts:,.0f} VC pts"
+            else:
+                sec_metric = f"{msg_pts:,.0f} text • {vc_pts:,.0f} VC"
+
+            progress = min(1.0, max(0.0, score / max_score)) if max_score > 0 else 0.0
+
+            entries.append(
+                LeaderboardEntry(
+                    rank=rank_offset,
+                    name=name,
+                    avatar_bytes=av_bytes,
+                    primary_metric=f"{score:,.0f} pts",
+                    secondary_metric=sec_metric,
+                    progress=progress,
+                    is_caller=(uid == self.author_id),
+                )
+            )
+
+        badge_text = f"ROLLING {self.window_days}D"
+        if self.source_mode == "text":
+            badge_text += " • TEXT"
+        elif self.source_mode == "voice":
+            badge_text += " • VOICE"
+
+        caller_status = f"Your Position: {self.caller_rank_str} • {self.caller_score:,.0f} pts"
+
+        return await self.image_gen.generate_leaderboard_card(
+            title=f"{self.guild.name}",
+            subtitle=f"Activity Leaderboard • Rolling {self.window_days} Days",
+            entries=entries,
+            badge_text=badge_text,
+            caller_rank_text=caller_status,
+            guild_name=self.guild.name,
+            accent_color="#EB459E",
+        )
+
+    async def _on_prev(self, interaction: discord.Interaction) -> None:
         if self.current_page > 0:
             self.current_page -= 1
+            await interaction.response.defer()
             self._build_layout()
-            await interaction.response.edit_message(view=self)
+            buf = await self.render_current_page()
+            file = discord.File(buf, filename="activity_leaderboard.png")
+            await interaction.edit_original_response(attachments=[file], view=self)
 
-    async def _on_next(self, interaction: discord.Interaction):
+    async def _on_next(self, interaction: discord.Interaction) -> None:
         if self.current_page < self.total_pages - 1:
             self.current_page += 1
+            await interaction.response.defer()
             self._build_layout()
-            await interaction.response.edit_message(view=self)
+            buf = await self.render_current_page()
+            file = discord.File(buf, filename="activity_leaderboard.png")
+            await interaction.edit_original_response(attachments=[file], view=self)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.author_id:
@@ -122,11 +290,19 @@ class LeaderboardPaginator(ModernV2LayoutView):
             return False
         return True
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: Any) -> None:
+        logger.exception("Error in LeaderboardPaginator", exc_info=error)
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("An error occurred while updating the leaderboard.", ephemeral=True)
+        except Exception:
+            pass
+
 
 # --- Configuration Modals & Views ---
 
 async def _refresh_parent_panel(parent_view) -> None:
-    """Safely re-render the parent dashboard panel after a config change (config-panel pattern)."""
+    """Safely re-render the parent dashboard panel after a config change (premium-cog pattern)."""
     if parent_view is None:
         return
     try:
@@ -235,7 +411,7 @@ class AddRolePointsModal(discord.ui.Modal):
 
 class AddRoleSelectView(ModernV2LayoutView):
     def __init__(self, bot: commands.Bot, parent_view: Optional["ActivityConfigDashboardView"] = None):
-        super().__init__(timeout=120)
+        super().__init__(timeout=600.0)
         self.bot = bot
         self.parent_view = parent_view
         self._build_layout()
@@ -276,7 +452,7 @@ class AddRoleSelectView(ModernV2LayoutView):
 
 class RemoveRoleSelectView(ModernV2LayoutView):
     def __init__(self, bot: commands.Bot, guild: discord.Guild, parent_view: Optional["ActivityConfigDashboardView"] = None):
-        super().__init__(timeout=120)
+        super().__init__(timeout=600.0)
         self.bot = bot
         self.guild = guild
         self.parent_view = parent_view
@@ -345,7 +521,7 @@ class RemoveRoleSelectView(ModernV2LayoutView):
 
 class BlacklistChannelSelectView(ModernV2LayoutView):
     def __init__(self, bot: commands.Bot, guild: discord.Guild, parent_view: Optional["ActivityConfigDashboardView"] = None):
-        super().__init__(timeout=120)
+        super().__init__(timeout=600.0)
         self.bot = bot
         self.guild = guild
         self.parent_view = parent_view
@@ -401,7 +577,7 @@ class BlacklistChannelSelectView(ModernV2LayoutView):
 
 class BlacklistRoleSelectView(ModernV2LayoutView):
     def __init__(self, bot: commands.Bot, guild: discord.Guild, parent_view: Optional["ActivityConfigDashboardView"] = None):
-        super().__init__(timeout=120)
+        super().__init__(timeout=600.0)
         self.bot = bot
         self.guild = guild
         self.parent_view = parent_view
@@ -554,7 +730,7 @@ class AddMultiplierModal(discord.ui.Modal):
 
 class MultiplierChannelSelectView(ModernV2LayoutView):
     def __init__(self, bot: commands.Bot, guild: discord.Guild, parent_view: Optional["ActivityConfigDashboardView"] = None):
-        super().__init__(timeout=120)
+        super().__init__(timeout=600.0)
         self.bot = bot
         self.guild = guild
         self.parent_view = parent_view
@@ -563,7 +739,7 @@ class MultiplierChannelSelectView(ModernV2LayoutView):
     def _build_layout(self):
         self.clear_items()
         container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-        container.add_item(discord.ui.TextDisplay("### Set Channel Multiplier\nSelect a channel to set its custom point multiplier."))
+        container.add_item(discord.ui.TextDisplay("### Set Channel Multiplier (Premium)\nSelect a channel to set its custom point multiplier."))
         container.add_item(discord.ui.Separator(visible=True))
 
         row = discord.ui.ActionRow()
@@ -594,7 +770,7 @@ class MultiplierChannelSelectView(ModernV2LayoutView):
 
 class MultiplierRoleSelectView(ModernV2LayoutView):
     def __init__(self, bot: commands.Bot, guild: discord.Guild, parent_view: Optional["ActivityConfigDashboardView"] = None):
-        super().__init__(timeout=120)
+        super().__init__(timeout=600.0)
         self.bot = bot
         self.guild = guild
         self.parent_view = parent_view
@@ -603,7 +779,7 @@ class MultiplierRoleSelectView(ModernV2LayoutView):
     def _build_layout(self):
         self.clear_items()
         container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-        container.add_item(discord.ui.TextDisplay("### Set Role Multiplier\nSelect a role to set its custom point multiplier."))
+        container.add_item(discord.ui.TextDisplay("### Set Role Multiplier (Premium)\nSelect a role to set its custom point multiplier."))
         container.add_item(discord.ui.Separator(visible=True))
 
         row = discord.ui.ActionRow()
@@ -632,13 +808,110 @@ class MultiplierRoleSelectView(ModernV2LayoutView):
             pass
 
 
+class EditRoleGainMessageModal(discord.ui.Modal, title="Edit Level-Up Message"):
+    msg_input = discord.ui.TextInput(
+        label="Message Template",
+        style=discord.TextStyle.paragraph,
+        placeholder="{user} reached the **{role}** activity tier with **{points}** points!",
+        min_length=1,
+        max_length=500,
+        required=True,
+    )
+
+    def __init__(self, bot: commands.Bot, current_msg: str, parent_view: Optional["ActivityConfigDashboardView"] = None):
+        super().__init__()
+        self.bot = bot
+        self.parent_view = parent_view
+        self.msg_input.default = current_msg
+
+    async def on_submit(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        if not guild or not self.bot.db_manager:
+            return
+
+        template = self.msg_input.value.strip()
+        await self.bot.db_manager.set_activity_role_gain_message(guild.id, template)
+        activity_cache.guild_settings[guild.id]["role_gain_message"] = template
+
+        view = create_v2_card_view(
+            title="Level-Up Message Updated",
+            description=f"Updated announcement message template to:\n\n`{template}`\n\n**Supported Tags:** `{{user}}`, `{{username}}`, `{{role}}`, `{{role_name}}`, `{{old_role}}`, `{{points}}`, `{{window}}`",
+            accent_color=COLOR_DEFAULT,
+        )
+        await interaction.response.send_message(view=view, ephemeral=True)
+        await _refresh_parent_panel(self.parent_view)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        logger.exception("Error in EditRoleGainMessageModal", exc_info=error)
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("Something went wrong saving the message template. Please try again.", ephemeral=True)
+        except Exception:
+            pass
+
+
+class SetAnnouncementChannelSelectView(ModernV2LayoutView):
+    def __init__(self, bot: commands.Bot, guild: discord.Guild, parent_view: Optional["ActivityConfigDashboardView"] = None):
+        super().__init__(timeout=600.0)
+        self.bot = bot
+        self.guild = guild
+        self.parent_view = parent_view
+        self._build_layout()
+
+    def _build_layout(self):
+        self.clear_items()
+        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
+        container.add_item(discord.ui.TextDisplay("### Set Level-Up Announcement Channel\nSelect a text channel for dedicated activity role gain announcements."))
+        container.add_item(discord.ui.Separator(visible=True))
+
+        row = discord.ui.ActionRow()
+        chan_select = discord.ui.ChannelSelect(
+            placeholder="Select a level-up channel...",
+            channel_types=[discord.ChannelType.text],
+            custom_id="actx_ann_chan_select",
+        )
+        chan_select.callback = self._on_select_channel
+        row.add_item(chan_select)
+        container.add_item(row)
+        self.add_item(container)
+
+    async def _on_select_channel(self, interaction: discord.Interaction):
+        values = (interaction.data or {}).get("values", []) if isinstance(interaction.data, dict) else []
+        if not values or not self.bot.db_manager:
+            return
+
+        c_id = int(values[0])
+        guild_id = self.guild.id
+
+        await self.bot.db_manager.set_activity_dedicated_channel_id(guild_id, c_id)
+        await self.bot.db_manager.set_activity_notify_dedicated_channel(guild_id, True)
+        activity_cache.guild_settings[guild_id]["dedicated_channel_id"] = c_id
+        activity_cache.guild_settings[guild_id]["notify_dedicated_channel"] = True
+
+        view = create_v2_card_view(
+            title="Level-Up Channel Configured",
+            description=f"Dedicated announcements channel set to <#{c_id}> and enabled.",
+            accent_color=COLOR_DEFAULT,
+        )
+        await interaction.response.send_message(view=view, ephemeral=True)
+        await _refresh_parent_panel(self.parent_view)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: Any) -> None:
+        logger.exception("Error in SetAnnouncementChannelSelectView", exc_info=error)
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("Something went wrong. Please try again from `/activity config`.", ephemeral=True)
+        except Exception:
+            pass
+
+
 class ActivityConfigDashboardView(ModernV2LayoutView):
     """Components V2 paginated control panel view for /activity config."""
 
-    PAGES = ("main", "roles", "blacklist", "multipliers")
+    PAGES = ("main", "roles", "announcements", "blacklist", "multipliers")
 
     def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild, page: str = "main"):
-        super().__init__(timeout=300)
+        super().__init__(timeout=900.0)
         self.bot = bot
         self.author_id = author_id
         self.guild = guild
@@ -691,7 +964,7 @@ class ActivityConfigDashboardView(ModernV2LayoutView):
         row.add_item(btn)
 
     async def _safe_edit(self, interaction: discord.Interaction) -> None:
-        """Edit the panel message with fallbacks (config-panel pattern)."""
+        """Edit the panel message with fallbacks (premium-cog pattern)."""
         try:
             if not interaction.response.is_done():
                 await interaction.response.edit_message(view=self)
@@ -716,6 +989,8 @@ class ActivityConfigDashboardView(ModernV2LayoutView):
             self._build_main_page(container)
         elif self.page == "roles":
             self._build_roles_page(container)
+        elif self.page == "announcements":
+            self._build_announcements_page(container)
         elif self.page == "blacklist":
             self._build_blacklist_page(container)
         elif self.page == "multipliers":
@@ -756,9 +1031,10 @@ class ActivityConfigDashboardView(ModernV2LayoutView):
             f"{EMOJI_REPLYCONT} **Manage Roles** — define role reward tiers: automatic roles given to "
             f"members who reach a point threshold. Currently **{len(role_tiers)}** tier(s)"
             f"{' with old-tier stripping enabled' if remove_old else ''}.\n"
+            f"{EMOJI_REPLYCONT} **Announcements** — level-up rank cards & broadcasts to dedicated channel, current chat, or DMs.\n"
             f"{EMOJI_REPLYCONT} **Blacklist** — exclude channels or roles from tracking. Currently "
             f"**{n_chans}** channel(s), **{n_text_roles}** text-role and **{n_vc_roles}** VC-role blacklist(s).\n"
-            f"{EMOJI_REPLY} **Multipliers** — scale how fast points are earned. Base applies to "
+            f"{EMOJI_REPLY} **Multipliers** (Premium) — scale how fast points are earned. Base applies to "
             "everything, Text/Voice apply per source, and channel/role multipliers stack on top. "
             f"Currently: {n_chan_mults} channel and {n_role_mults} role multiplier(s)."
         ))
@@ -767,6 +1043,7 @@ class ActivityConfigDashboardView(ModernV2LayoutView):
         row = discord.ui.ActionRow()
         self._add_button(row, "Set Window", self.btn_set_window, "actx_main_window", discord.ButtonStyle.primary)
         self._add_button(row, "Manage Roles", self.btn_goto_roles, "actx_main_roles")
+        self._add_button(row, "Announcements", self.btn_goto_announcements, "actx_main_ann")
         self._add_button(row, "Blacklist", self.btn_goto_blacklist, "actx_main_blacklist")
         self._add_button(row, "Multipliers", self.btn_goto_multipliers, "actx_main_multipliers")
         container.add_item(row)
@@ -815,6 +1092,70 @@ class ActivityConfigDashboardView(ModernV2LayoutView):
         self._add_button(back_row, "Main Menu", self.btn_goto_main, "actx_roles_back")
         container.add_item(back_row)
 
+    # --- Page: Level-Up Announcements ---
+    def _build_announcements_page(self, container: discord.ui.Container) -> None:
+        self._add_header(container, "Activity Level-Up Feed & Announcements")
+
+        guild_id = self.guild.id
+        settings = activity_cache.get_settings(guild_id)
+        notify_dm = settings.get("notify_dm", True)
+        notify_ded = settings.get("notify_dedicated_channel", False)
+        notify_cur = settings.get("notify_current_channel", False)
+        ded_chan_id = settings.get("dedicated_channel_id")
+        msg_template = settings.get(
+            "role_gain_message",
+            "{user} reached the **{role}** activity tier with **{points}** points!"
+        )
+
+        chan_mention = f"<#{ded_chan_id}>" if ded_chan_id else "*Not configured*"
+
+        container.add_item(discord.ui.TextDisplay(
+            "**Level-Up Notifications & Rank Cards**\n"
+            "When members unlock an activity role tier, Dexel can post a celebratory announcement "
+            "along with a custom-rendered level-up card. Any of the 3 destinations below can be enabled simultaneously."
+        ))
+        container.add_item(discord.ui.TextDisplay(
+            f"{EMOJI_REPLYCONT} **Direct Messages (DMs):** **{'Enabled' if notify_dm else 'Disabled'}**\n"
+            f"{EMOJI_REPLYCONT} **Dedicated Channel:** **{'Enabled' if notify_ded else 'Disabled'}** (Channel: {chan_mention})\n"
+            f"{EMOJI_REPLYCONT} **Current Channel:** **{'Enabled (Text channel or VC text chat)' if notify_cur else 'Disabled'}**\n"
+            f"{EMOJI_REPLY} **Message Template:**\n`{msg_template}`"
+        ))
+        container.add_item(discord.ui.Separator(visible=True))
+
+        row1 = discord.ui.ActionRow()
+        dm_btn = discord.ui.Button(
+            label=f"DMs: {'ON' if notify_dm else 'OFF'}",
+            style=discord.ButtonStyle.success if notify_dm else discord.ButtonStyle.secondary,
+            custom_id="actx_ann_dm",
+        )
+        dm_btn.callback = self.btn_toggle_dm
+        row1.add_item(dm_btn)
+
+        ded_btn = discord.ui.Button(
+            label=f"Dedicated: {'ON' if notify_ded else 'OFF'}",
+            style=discord.ButtonStyle.success if notify_ded else discord.ButtonStyle.secondary,
+            custom_id="actx_ann_ded",
+        )
+        ded_btn.callback = self.btn_toggle_dedicated
+        row1.add_item(ded_btn)
+
+        self._add_button(row1, "Set Channel", self.btn_set_dedicated_chan, "actx_ann_set_chan", discord.ButtonStyle.primary)
+
+        cur_btn = discord.ui.Button(
+            label=f"Current: {'ON' if notify_cur else 'OFF'}",
+            style=discord.ButtonStyle.success if notify_cur else discord.ButtonStyle.secondary,
+            custom_id="actx_ann_cur",
+        )
+        cur_btn.callback = self.btn_toggle_current
+        row1.add_item(cur_btn)
+        container.add_item(row1)
+
+        row2 = discord.ui.ActionRow()
+        self._add_button(row2, "Edit Message", self.btn_edit_ann_msg, "actx_ann_msg", discord.ButtonStyle.primary)
+        self._add_button(row2, "Send Test Card", self.btn_test_ann, "actx_ann_test", discord.ButtonStyle.secondary)
+        self._add_button(row2, "Main Menu", self.btn_goto_main, "actx_ann_back")
+        container.add_item(row2)
+
     # --- Page: Blacklist ---
     def _build_blacklist_page(self, container: discord.ui.Container) -> None:
         self._add_header(container, "Activity Blacklists")
@@ -862,8 +1203,8 @@ class ActivityConfigDashboardView(ModernV2LayoutView):
             f"{EMOJI_REPLYCONT} Base: **{mults.get('base', 1.0)}x**\n"
             f"{EMOJI_REPLYCONT} Text: **{mults.get('text', 1.0)}x**\n"
             f"{EMOJI_REPLYCONT} Voice: **{mults.get('voice', 1.0)}x**\n"
-            f"{EMOJI_REPLYCONT} Channels: {chan_mults}\n"
-            f"{EMOJI_REPLY} Roles: {role_mults}"
+            f"{EMOJI_REPLYCONT} Channels (Premium): {chan_mults}\n"
+            f"{EMOJI_REPLY} Roles (Premium): {role_mults}"
         ))
         container.add_item(discord.ui.Separator(visible=True))
 
@@ -891,13 +1232,16 @@ class ActivityConfigDashboardView(ModernV2LayoutView):
     async def btn_goto_roles(self, interaction: discord.Interaction):
         await self._goto(interaction, "roles")
 
+    async def btn_goto_announcements(self, interaction: discord.Interaction):
+        await self._goto(interaction, "announcements")
+
     async def btn_goto_blacklist(self, interaction: discord.Interaction):
         await self._goto(interaction, "blacklist")
 
     async def btn_goto_multipliers(self, interaction: discord.Interaction):
         await self._goto(interaction, "multipliers")
 
-    # --- Actions ---
+    # --- Actions: Settings & Tiers ---
     async def btn_set_window(self, interaction: discord.Interaction):
         settings = activity_cache.get_settings(self.guild.id)
         modal = SetWindowModal(self.bot, settings.get("activity_window_days", 7), parent_view=self)
@@ -924,6 +1268,102 @@ class ActivityConfigDashboardView(ModernV2LayoutView):
         view = RemoveRoleSelectView(self.bot, self.guild, parent_view=self)
         await interaction.response.send_message(view=view, ephemeral=True)
 
+    # --- Actions: Announcements ---
+    async def btn_toggle_dm(self, interaction: discord.Interaction):
+        if not self.bot.db_manager:
+            return
+        settings = activity_cache.get_settings(self.guild.id)
+        new_val = not settings.get("notify_dm", True)
+        await self.bot.db_manager.set_activity_notify_dm(self.guild.id, new_val)
+        activity_cache.guild_settings[self.guild.id]["notify_dm"] = new_val
+        self._build_layout()
+        await self._safe_edit(interaction)
+
+    async def btn_toggle_dedicated(self, interaction: discord.Interaction):
+        if not self.bot.db_manager:
+            return
+        settings = activity_cache.get_settings(self.guild.id)
+        new_val = not settings.get("notify_dedicated_channel", False)
+        await self.bot.db_manager.set_activity_notify_dedicated_channel(self.guild.id, new_val)
+        activity_cache.guild_settings[self.guild.id]["notify_dedicated_channel"] = new_val
+        self._build_layout()
+        await self._safe_edit(interaction)
+
+    async def btn_set_dedicated_chan(self, interaction: discord.Interaction):
+        view = SetAnnouncementChannelSelectView(self.bot, self.guild, parent_view=self)
+        await interaction.response.send_message(view=view, ephemeral=True)
+
+    async def btn_toggle_current(self, interaction: discord.Interaction):
+        if not self.bot.db_manager:
+            return
+        settings = activity_cache.get_settings(self.guild.id)
+        new_val = not settings.get("notify_current_channel", False)
+        await self.bot.db_manager.set_activity_notify_current_channel(self.guild.id, new_val)
+        activity_cache.guild_settings[self.guild.id]["notify_current_channel"] = new_val
+        self._build_layout()
+        await self._safe_edit(interaction)
+
+    async def btn_edit_ann_msg(self, interaction: discord.Interaction):
+        settings = activity_cache.get_settings(self.guild.id)
+        modal = EditRoleGainMessageModal(
+            self.bot,
+            settings.get("role_gain_message", "{user} reached the **{role}** activity tier with **{points}** points!"),
+            parent_view=self,
+        )
+        await interaction.response.send_modal(modal)
+
+    async def btn_test_ann(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        guild = self.guild
+        member = interaction.user if isinstance(interaction.user, discord.Member) else guild.get_member(interaction.user.id)
+        if not member:
+            await interaction.followup.send("Could not resolve member for preview.", ephemeral=True)
+            return
+
+        settings = activity_cache.get_settings(guild.id)
+        role_tiers = sorted(activity_cache.role_tiers.get(guild.id, {}).items(), key=lambda x: x[1])
+
+        sample_old = "Novice"
+        sample_new = "Active Member"
+        sample_role_obj = None
+        if role_tiers:
+            sample_role_obj = guild.get_role(role_tiers[-1][0])
+            sample_new = sample_role_obj.name if sample_role_obj else "Active Tier"
+            if len(role_tiers) > 1:
+                old_obj = guild.get_role(role_tiers[0][0])
+                if old_obj:
+                    sample_old = old_obj.name
+
+        color_hex = f"#{int(sample_role_obj.color.value if sample_role_obj and sample_role_obj.color.value != 0 else COLOR_DEFAULT):06X}" if sample_role_obj else "#EB459E"
+
+        image_gen = ImageGenerator()
+        card_buf = await image_gen.generate_levelup_card(
+            member,
+            old_tier_name=sample_old,
+            new_tier_name=sample_new,
+            points=activity_cache.get_user_total_points(guild.id, member.id, settings.get("activity_window_days", 7)) or 250.0,
+            accent_color=color_hex,
+        )
+
+        template = settings.get("role_gain_message", "{user} reached the **{role}** activity tier with **{points}** points!")
+        formatted_msg = (
+            template.replace("{user}", member.mention)
+            .replace("{username}", member.display_name)
+            .replace("{role}", sample_role_obj.mention if sample_role_obj else f"**{sample_new}**")
+            .replace("{role_name}", sample_new)
+            .replace("{old_role}", sample_old)
+            .replace("{points}", "250")
+            .replace("{window}", str(settings.get("activity_window_days", 7)))
+        )
+
+        preview_file = discord.File(card_buf, filename="levelup_preview.png")
+        await interaction.followup.send(
+            content=f"**[Preview / Test Level-Up Announcement]**\n{formatted_msg}",
+            file=preview_file,
+            ephemeral=True,
+        )
+
+    # --- Actions: Blacklist & Multipliers ---
     async def btn_black_chan(self, interaction: discord.Interaction):
         view = BlacklistChannelSelectView(self.bot, self.guild, parent_view=self)
         await interaction.response.send_message(view=view, ephemeral=True)
@@ -953,12 +1393,15 @@ class ActivityConfigDashboardView(ModernV2LayoutView):
         await interaction.response.send_message(view=view, ephemeral=True)
 
 
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
+@app_commands.allowed_installs(guilds=True, users=False)
 class Activity(commands.GroupCog, name="activity", description="Dexel Activity Tracking & Leaderboard Commands"):
     """Full-fledged Activity Tracking & Role Management System for Dexel."""
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self.last_message: Dict[Tuple[int, int], datetime] = {}
+        self.role_dm_cooldown: Dict[Tuple[int, int, int], datetime] = {}
 
         # Database flush buffers
         self.raw_records_buffer: List[Tuple[int, int, Optional[int], str, datetime]] = []
@@ -969,30 +1412,43 @@ class Activity(commands.GroupCog, name="activity", description="Dexel Activity T
         self.user_vc_task.start()
         self.db_flush_task.start()
         self.hourly_role_audit_task.start()
+        self.cache_eviction_task.start()
 
     def cog_unload(self) -> None:
         self.user_vc_task.cancel()
         self.db_flush_task.cancel()
         self.hourly_role_audit_task.cancel()
+        self.cache_eviction_task.cancel()
+
+    def invalidate_config_cache(self, guild_id: int) -> None:
+        """Cache invalidation hook for external writers (REST API / Dashboard)."""
+        pass
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
         if self.bot.db_manager:
-            await activity_cache.load_from_db(self.bot.db_manager)
+            try:
+                await activity_cache.load_from_db(self.bot.db_manager)
+            except Exception as e:
+                logger.exception(f"Failed to load activity cache on ready: {e}")
 
     # --- DM Notification Helpers ---
     async def send_dm_notification(self, member: discord.Member, view: discord.ui.View) -> None:
         if not self.bot.db_manager:
             return
-        enabled = await self.bot.db_manager.get_user_notification_setting(member.id)
-        if enabled:
-            try:
+        try:
+            enabled = await self.bot.db_manager.get_user_notification_setting(member.id)
+            if enabled:
                 await member.send(view=view)
-            except Exception:
-                pass  # User DMs closed or blocked
+        except Exception:
+            pass  # User DMs closed, blocked, or database error
 
     # --- Role Evaluation Engine ---
-    async def evaluate_member_roles(self, member: discord.Member) -> None:
+    async def evaluate_member_roles(
+        self,
+        member: discord.Member,
+        trigger_channel: Optional[discord.abc.Messageable] = None,
+    ) -> None:
         """Evaluate and manage activity role tiers for a member."""
         if member.bot or not member.guild or not member.guild.me.guild_permissions.manage_roles:
             return
@@ -1010,12 +1466,21 @@ class Activity(commands.GroupCog, name="activity", description="Dexel Activity T
         user_points = activity_cache.get_user_total_points(guild_id, member.id, window_days)
         sorted_tiers = sorted(role_tiers_dict.items(), key=lambda x: x[1], reverse=True)
 
+        # Identify existing highest role tier member currently has (before changes)
+        current_highest_role: Optional[discord.Role] = None
+        for r_id, _ in sorted_tiers:
+            r = guild.get_role(r_id)
+            if r and r in member.roles:
+                current_highest_role = r
+                break
+
         added_top_role = False
         bot_top_role = guild.me.top_role
+        now_utc = discord.utils.utcnow().replace(tzinfo=None)
 
         for role_id, threshold in sorted_tiers:
             role = guild.get_role(role_id)
-            if not role or bot_top_role.position <= role.position:
+            if not role or bot_top_role.position <= role.position or role.is_default() or role.managed:
                 continue
 
             if user_points >= threshold:
@@ -1025,16 +1490,77 @@ class Activity(commands.GroupCog, name="activity", description="Dexel Activity T
                             await member.add_roles(role, reason="Dexel Activity Tier Gained")
                             logger.info(f"Assigned activity role {role.name} to {member} in {guild.name}")
 
-                            # DM Celebration Notification
-                            dm_view = create_v2_card_view(
-                                title=f"Activity Tier Unlocked in {guild.name}!",
-                                description=(
-                                    f"Congratulations! You reached **{user_points:,.0f} activity points** in "
-                                    f"**{guild.name}** over the last {window_days} days and unlocked the **{role.name}** role!"
-                                ),
-                                accent_color=COLOR_DEFAULT,
+                            # Build formatted announcement text
+                            template = settings.get(
+                                "role_gain_message",
+                                "{user} reached the **{role}** activity tier with **{points}** points!"
                             )
-                            await self.send_dm_notification(member, dm_view)
+                            old_name = current_highest_role.name if current_highest_role else "No Tier"
+                            formatted_msg = (
+                                template.replace("{user}", member.mention)
+                                .replace("{username}", member.display_name)
+                                .replace("{role}", role.mention)
+                                .replace("{role_name}", role.name)
+                                .replace("{old_role}", old_name)
+                                .replace("{points}", f"{user_points:,.0f}")
+                                .replace("{window}", str(window_days))
+                            )
+
+                            # Generate Level-Up Card image
+                            role_color = role.color if role.color.value != 0 else COLOR_DEFAULT
+                            accent_hex = f"#{int(role_color):06X}"
+
+                            card_bytes: Optional[bytes] = None
+                            try:
+                                card_buf = await ImageGenerator().generate_levelup_card(
+                                    member,
+                                    old_tier_name=current_highest_role.name if current_highest_role else None,
+                                    new_tier_name=role.name,
+                                    points=user_points,
+                                    accent_color=accent_hex,
+                                )
+                                card_bytes = card_buf.getvalue()
+                            except Exception as img_err:
+                                logger.warning(f"Failed to generate levelup card for {member.id}: {img_err}")
+
+                            # --- Dispatch 1: DMs (if enabled) ---
+                            if settings.get("notify_dm", True):
+                                try:
+                                    dm_enabled = await self.bot.db_manager.get_user_notification_setting(member.id)
+                                    if dm_enabled:
+                                        if card_bytes:
+                                            dm_file = discord.File(io.BytesIO(card_bytes), filename="levelup.png")
+                                            await member.send(content=formatted_msg, file=dm_file)
+                                        else:
+                                            await member.send(content=formatted_msg)
+                                except Exception:
+                                    pass  # DMs closed or blocked
+
+                            # --- Dispatch 2: Dedicated Channel (if enabled) ---
+                            if settings.get("notify_dedicated_channel", False):
+                                ded_chan_id = settings.get("dedicated_channel_id")
+                                if ded_chan_id:
+                                    ded_chan = guild.get_channel(ded_chan_id)
+                                    if ded_chan and hasattr(ded_chan, "send"):
+                                        try:
+                                            if card_bytes:
+                                                chan_file = discord.File(io.BytesIO(card_bytes), filename="levelup.png")
+                                                await ded_chan.send(content=formatted_msg, file=chan_file)
+                                            else:
+                                                await ded_chan.send(content=formatted_msg)
+                                        except Exception as ded_err:
+                                            logger.warning(f"Failed to send level-up card to dedicated channel {ded_chan_id}: {ded_err}")
+
+                            # --- Dispatch 3: Current Channel (if enabled) ---
+                            if settings.get("notify_current_channel", False) and trigger_channel and hasattr(trigger_channel, "send"):
+                                try:
+                                    if card_bytes:
+                                        cur_file = discord.File(io.BytesIO(card_bytes), filename="levelup.png")
+                                        await trigger_channel.send(content=formatted_msg, file=cur_file)
+                                    else:
+                                        await trigger_channel.send(content=formatted_msg)
+                                except Exception as cur_err:
+                                    logger.warning(f"Failed to send level-up card to current channel: {cur_err}")
 
                         except Exception as e:
                             logger.warning(f"Failed to add role {role.id} to {member.id}: {e}")
@@ -1052,16 +1578,20 @@ class Activity(commands.GroupCog, name="activity", description="Dexel Activity T
                     await member.remove_roles(role, reason="Dexel Activity Point Threshold Lost")
                     logger.info(f"Stripped activity role {role.name} from {member} in {guild.name}")
 
-                    # DM Demotion Notification
-                    dm_view = create_v2_card_view(
-                        title=f"Activity Tier Update from {guild.name}",
-                        description=(
-                            f"Your **{role.name}** role in **{guild.name}** was removed because your activity "
-                            f"dropped to **{user_points:,.0f} points** (required: {threshold:,} points) over the last {window_days} days."
-                        ),
-                        accent_color=COLOR_DEFAULT,
-                    )
-                    await self.send_dm_notification(member, dm_view)
+                    # DM Demotion Notification (debounced, DM only per requirement)
+                    dm_key = (guild_id, member.id, role.id)
+                    last_dm = self.role_dm_cooldown.get(dm_key)
+                    if not last_dm or (now_utc - last_dm) > timedelta(hours=1):
+                        self.role_dm_cooldown[dm_key] = now_utc
+                        dm_view = create_v2_card_view(
+                            title=f"Activity Tier Update from {guild.name}",
+                            description=(
+                                f"Your **{role.name}** role in **{guild.name}** was removed because your activity "
+                                f"dropped to **{user_points:,.0f} points** (required: {threshold:,} points) over the last {window_days} days."
+                            ),
+                            accent_color=COLOR_DEFAULT,
+                        )
+                        await self.send_dm_notification(member, dm_view)
 
                 except Exception as e:
                     logger.warning(f"Failed to remove role {role.id} from {member.id}: {e}")
@@ -1074,28 +1604,31 @@ class Activity(commands.GroupCog, name="activity", description="Dexel Activity T
 
         guild_id = message.guild.id
         author = message.author
-        channel_id = message.channel.id
+
+        # 1. Early-exit: Check 1-minute per-user cooldown first before computing role sets/blacklists
+        now = discord.utils.utcnow().replace(tzinfo=None)
+        key = (guild_id, author.id)
+        last_time = self.last_message.get(key)
+        if last_time and (now - last_time) < timedelta(minutes=1):
+            return
+
+        channel = message.channel
+        channel_id = channel.id
+        parent_id = getattr(channel, "parent_id", None)
 
         blacklists = activity_cache.blacklists[guild_id]
-        if channel_id in blacklists["channels"]:
+        if channel_id in blacklists["channels"] or (parent_id and parent_id in blacklists["channels"]):
             return
 
         author_role_ids = set(r.id for r in author.roles)
         if author_role_ids.intersection(blacklists["text_roles"]):
             return
 
-        now = discord.utils.utcnow().replace(tzinfo=None)
-        key = (guild_id, author.id)
-        last_time = self.last_message.get(key)
-
-        if last_time and (now - last_time) < timedelta(minutes=1):
-            return
-
         self.last_message[key] = now
 
         # Calculate effective multiplier (base * text/voice * role * channel)
-        mult = activity_cache.get_effective_multiplier(guild_id, channel_id, author, source="text")
-        awarded_pts = 1.0 * mult
+        mult = activity_cache.get_effective_multiplier(guild_id, channel_id, author, source="text", parent_channel_id=parent_id)
+        awarded_pts = point_weight("message") * mult
 
         # Add to memory cache
         activity_cache.add_point(guild_id, author.id, "message", now, points=awarded_pts)
@@ -1113,7 +1646,7 @@ class Activity(commands.GroupCog, name="activity", description="Dexel Activity T
         self.monthly_counts_buffer[(*b_key, month_date)] += awarded_pts
 
         # Evaluate role tier
-        await self.evaluate_member_roles(author)
+        await self.evaluate_member_roles(author, trigger_channel=message.channel)
 
     # --- Voice Tracking Task (Every 60 Seconds) ---
     @tasks.loop(minutes=1)
@@ -1121,47 +1654,55 @@ class Activity(commands.GroupCog, name="activity", description="Dexel Activity T
         now = discord.utils.utcnow().replace(tzinfo=None)
 
         for guild in self.bot.guilds:
-            guild_id = guild.id
-            blacklists = activity_cache.blacklists[guild_id]
+            try:
+                guild_id = guild.id
+                blacklists = activity_cache.blacklists[guild_id]
 
-            for vc in guild.voice_channels:
-                if vc.id in blacklists["channels"] or vc == guild.afk_channel:
-                    continue
-
-                non_bot_members = [m for m in vc.members if not m.bot]
-                if len(non_bot_members) < 2:
-                    continue  # Require at least 2 non-bot members in VC to count activity
-
-                for member in non_bot_members:
-                    voice_state = member.voice
-                    if not voice_state or any([
-                        voice_state.deaf, voice_state.mute,
-                        voice_state.self_deaf, voice_state.self_mute,
-                        voice_state.afk
-                    ]):
+                channels = list(guild.voice_channels) + list(guild.stage_channels)
+                for vc in channels:
+                    parent_id = getattr(vc, "parent_id", None)
+                    if vc.id in blacklists["channels"] or (parent_id and parent_id in blacklists["channels"]) or vc == guild.afk_channel:
                         continue
 
-                    if set(r.id for r in member.roles).intersection(blacklists["vc_roles"]):
-                        continue
+                    non_bot_members = [m for m in vc.members if not m.bot]
+                    if len(non_bot_members) < 2:
+                        continue  # Require at least 2 non-bot members in VC to count activity
 
-                    # Calculate effective multiplier (base * text/voice * role * channel)
-                    mult = activity_cache.get_effective_multiplier(guild_id, vc.id, member, source="voice")
-                    awarded_pts = 1.0 * mult
+                    for member in non_bot_members:
+                        try:
+                            voice_state = member.voice
+                            if not voice_state or any((
+                                voice_state.deaf, voice_state.mute,
+                                voice_state.self_deaf, voice_state.self_mute,
+                                voice_state.afk
+                            )):
+                                continue
 
-                    # Award voice points per minute
-                    activity_cache.add_point(guild_id, member.id, "voice", now, points=awarded_pts)
-                    self.raw_records_buffer.append((member.id, guild_id, vc.id, "voice", now))
+                            if set(r.id for r in member.roles).intersection(blacklists["vc_roles"]):
+                                continue
 
-                    hour_dt = now.replace(minute=0, second=0, microsecond=0)
-                    day_date = now.date()
-                    month_date = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).date()
+                            # Calculate effective multiplier (base * text/voice * role * channel)
+                            mult = activity_cache.get_effective_multiplier(guild_id, vc.id, member, source="voice", parent_channel_id=parent_id)
+                            awarded_pts = point_weight("voice") * mult
 
-                    b_key = (guild_id, member.id, "voice")
-                    self.hourly_counts_buffer[(*b_key, hour_dt)] += awarded_pts
-                    self.daily_counts_buffer[(*b_key, day_date)] += awarded_pts
-                    self.monthly_counts_buffer[(*b_key, month_date)] += awarded_pts
+                            # Award voice points per minute
+                            activity_cache.add_point(guild_id, member.id, "voice", now, points=awarded_pts)
+                            self.raw_records_buffer.append((member.id, guild_id, vc.id, "voice", now))
 
-                    await self.evaluate_member_roles(member)
+                            hour_dt = now.replace(minute=0, second=0, microsecond=0)
+                            day_date = now.date()
+                            month_date = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).date()
+
+                            b_key = (guild_id, member.id, "voice")
+                            self.hourly_counts_buffer[(*b_key, hour_dt)] += awarded_pts
+                            self.daily_counts_buffer[(*b_key, day_date)] += awarded_pts
+                            self.monthly_counts_buffer[(*b_key, month_date)] += awarded_pts
+
+                            await self.evaluate_member_roles(member, trigger_channel=vc)
+                        except Exception as e:
+                            logger.warning(f"Error processing VC activity for member {member.id} in guild {guild_id}: {e}")
+            except Exception as e:
+                logger.exception(f"Error in user_vc_task for guild {getattr(guild, 'id', None)}: {e}")
 
     @user_vc_task.before_loop
     async def before_user_vc_task(self) -> None:
@@ -1196,9 +1737,36 @@ class Activity(commands.GroupCog, name="activity", description="Dexel Activity T
             await self.bot.db_manager.flush_activity_data(
                 raw_snapshot, hourly_records, daily_records, monthly_records
             )
-            logger.info(f"Flushed {len(raw_snapshot)} raw activity events to database.")
+        except (
+            asyncpg.PostgresConnectionError,
+            asyncpg.ConnectionDoesNotExistError,
+            asyncpg.QueryCanceledError,
+            ConnectionResetError,
+            TimeoutError,
+            asyncio.TimeoutError,
+            OSError,
+        ) as conn_err:
+            logger.warning(
+                f"[Activity] Transient DB connection issue while flushing activity data ({type(conn_err).__name__}: {conn_err or 'timeout'}). Retrying next tick..."
+            )
+            # Restore buffer snapshots to avoid permanent data loss on transient DB errors
+            self.raw_records_buffer.extend(raw_snapshot)
+            for (g, u, src, hr), pts in hourly_snapshot:
+                self.hourly_counts_buffer[(g, u, src, hr)] += pts
+            for (g, u, src, dy), pts in daily_snapshot:
+                self.daily_counts_buffer[(g, u, src, dy)] += pts
+            for (g, u, src, mn), pts in monthly_snapshot:
+                self.monthly_counts_buffer[(g, u, src, mn)] += pts
         except Exception as e:
-            logger.error(f"Failed to flush activity records to database: {e}")
+            logger.error(f"Failed to flush activity records to database ({type(e).__name__}): {e}", exc_info=True)
+            # Restore buffer snapshots to avoid permanent data loss on unexpected DB errors
+            self.raw_records_buffer.extend(raw_snapshot)
+            for (g, u, src, hr), pts in hourly_snapshot:
+                self.hourly_counts_buffer[(g, u, src, hr)] += pts
+            for (g, u, src, dy), pts in daily_snapshot:
+                self.daily_counts_buffer[(g, u, src, dy)] += pts
+            for (g, u, src, mn), pts in monthly_snapshot:
+                self.monthly_counts_buffer[(g, u, src, mn)] += pts
 
     @db_flush_task.before_loop
     async def before_db_flush_task(self) -> None:
@@ -1207,23 +1775,52 @@ class Activity(commands.GroupCog, name="activity", description="Dexel Activity T
     # --- Hourly Audit Task ---
     @tasks.loop(hours=1)
     async def hourly_role_audit_task(self) -> None:
-        logger.info("Executing hourly activity role audit sweep...")
+        logger.debug("Executing hourly activity role audit sweep...")
         for guild in self.bot.guilds:
-            role_tiers_dict = activity_cache.role_tiers.get(guild.id, {})
-            if not role_tiers_dict:
-                continue
+            try:
+                role_tiers_dict = activity_cache.role_tiers.get(guild.id, {})
+                if not role_tiers_dict:
+                    continue
 
-            members_to_check = set()
-            for role_id in role_tiers_dict.keys():
-                role = guild.get_role(role_id)
-                if role:
-                    members_to_check.update(role.members)
+                members_to_check = set()
+                for role_id in role_tiers_dict.keys():
+                    role = guild.get_role(role_id)
+                    if role:
+                        members_to_check.update(role.members)
 
-            for member in members_to_check:
-                await self.evaluate_member_roles(member)
+                for member in members_to_check:
+                    try:
+                        await self.evaluate_member_roles(member)
+                        await asyncio.sleep(0.05)
+                    except Exception as e:
+                        logger.warning(f"Error auditing activity roles for member {member.id} in {guild.id}: {e}")
+            except Exception as e:
+                logger.exception(f"Error in hourly_role_audit_task for guild {getattr(guild, 'id', None)}: {e}")
 
     @hourly_role_audit_task.before_loop
     async def before_hourly_role_audit_task(self) -> None:
+        await self.bot.wait_until_ready()
+
+    # --- Daily Cache Eviction Task ---
+    @tasks.loop(hours=24)
+    async def cache_eviction_task(self) -> None:
+        """Periodic sweep to evict expired activity buckets and prune memory caches."""
+        try:
+            activity_cache.evict_expired()
+            now = discord.utils.utcnow().replace(tzinfo=None)
+            cutoff = now - timedelta(minutes=10)
+            for key in list(self.last_message.keys()):
+                if self.last_message[key] < cutoff:
+                    del self.last_message[key]
+            dm_cutoff = now - timedelta(hours=24)
+            for key in list(self.role_dm_cooldown.keys()):
+                if self.role_dm_cooldown[key] < dm_cutoff:
+                    del self.role_dm_cooldown[key]
+        except Exception as e:
+            logger.exception(f"Error in cache_eviction_task: {e}")
+
+    @cache_eviction_task.before_loop
+    async def before_cache_eviction_task(self) -> None:
         await self.bot.wait_until_ready()
 
     # --- Slash Commands ---
@@ -1259,41 +1856,29 @@ class Activity(commands.GroupCog, name="activity", description="Dexel Activity T
 
         src_mode = source or "combined"
         leaderboard_data = activity_cache.get_guild_leaderboard(guild.id, window_days, source=src_mode)
-        formatted_lines = []
-
         caller_rank_str = "Unranked"
         caller_score = 0.0
 
-        rank = 1
-        for uid, bd, score in leaderboard_data:
+        for rank, (uid, bd, score) in enumerate(leaderboard_data, start=1):
             if uid == interaction.user.id:
                 caller_rank_str = f"#{rank}"
                 caller_score = score
-
-            member = guild.get_member(uid)
-            if not member:
-                continue
-
-            msgs = int(bd.get("message", 0))
-            vc_mins = int(bd.get("voice", 0))
-            vc_hours = vc_mins // 60
-            rem_mins = vc_mins % 60
-            vc_fmt = f"{vc_hours}h {rem_mins}m" if vc_hours > 0 else f"{rem_mins}m"
-
-            badge = f"#{rank}"
-            line = f"{badge}. **{member.mention}** — **{score:,.0f} pts** ({msgs:,} text, {vc_fmt} VC)"
-            formatted_lines.append(line)
-            rank += 1
+                break
 
         title_suffix = " (Text Only)" if src_mode == "text" else " (Voice Only)" if src_mode == "voice" else ""
         paginator = LeaderboardPaginator(
-            items=formatted_lines,
+            guild=guild,
+            raw_data=leaderboard_data,
             author_id=interaction.user.id,
             title=f"Activity Leaderboard ({window_days} Days){title_suffix}",
+            window_days=window_days,
+            source_mode=src_mode,
             caller_rank_str=caller_rank_str,
-            caller_score=caller_score
+            caller_score=caller_score,
         )
-        await interaction.followup.send(view=paginator)
+        buf = await paginator.render_current_page()
+        file = discord.File(buf, filename="activity_leaderboard.png")
+        await interaction.followup.send(file=file, view=paginator)
 
     @app_commands.command(name="roles", description="View configured activity role tiers and requirements")
     @command_cooldown(1, 3.0)
@@ -1376,66 +1961,45 @@ class Activity(commands.GroupCog, name="activity", description="Dexel Activity T
 
         await interaction.response.defer()
 
-        # Cerberus-identical rolling window calculation
+        # Rolling window calculation
         guild_window = settings.get("activity_window_days", 7)
-        today = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+        today = discord.utils.utcnow().replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
 
         if window_days <= 15:
             bucket_type = "hour"
-        elif window_days > 365 * 2:
-            bucket_type = "month"
+            step_count = window_days * 24
+            rolling_window_size = guild_window * 24
+            graph_start_bucket = discord.utils.utcnow().replace(minute=0, second=0, microsecond=0, tzinfo=None) - timedelta(hours=step_count - 1)
+            history_start = graph_start_bucket - timedelta(hours=rolling_window_size)
+            step_delta = timedelta(hours=1)
         else:
             bucket_type = "day"
+            step_count = window_days
+            rolling_window_size = guild_window
+            graph_start = today - timedelta(days=window_days - 1)
+            graph_start_bucket = graph_start.replace(hour=0, minute=0, second=0, microsecond=0)
+            history_start = graph_start_bucket - timedelta(days=rolling_window_size)
+            step_delta = timedelta(days=1)
 
         def compute_rolling(target_m: discord.Member) -> List[float]:
             bucketed = activity_cache.get_bucketed_points(guild.id, target_m.id, bucket_type)
-            if bucket_type == "month":
-                graph_start = today - timedelta(days=window_days - 1)
-                current_month = graph_start.replace(day=1)
-                end_month = today.replace(day=1)
-                m_points = []
-                bucket = current_month
-                while bucket <= end_month:
-                    counter = bucketed.get(bucket.date() if isinstance(bucket, datetime) else bucket)
-                    pts = (counter.get("message", 0) * point_weight("message")) + (counter.get("voice", 0) * point_weight("voice")) if counter else 0.0
-                    m_points.append(pts)
-                    if bucket.month == 12:
-                        bucket = bucket.replace(year=bucket.year + 1, month=1)
-                    else:
-                        bucket = bucket.replace(month=bucket.month + 1)
-                return m_points
-            else:
-                if bucket_type == "hour":
-                    step_count = window_days * 24
-                    rolling_window_size = guild_window * 24
-                    graph_start_bucket = datetime.utcnow().replace(minute=0, second=0, microsecond=0) - timedelta(hours=step_count - 1)
-                    history_start = graph_start_bucket - timedelta(hours=rolling_window_size)
-                    step_delta = timedelta(hours=1)
-                else:
-                    step_count = window_days
-                    rolling_window_size = guild_window
-                    graph_start = today - timedelta(days=window_days - 1)
-                    graph_start_bucket = graph_start.replace(hour=0, minute=0, second=0, microsecond=0)
-                    history_start = graph_start_bucket - timedelta(days=rolling_window_size)
-                    step_delta = timedelta(days=1)
+            raw_points = []
+            for offset in range(step_count + rolling_window_size):
+                bucket_dt = history_start + (step_delta * offset)
+                bucket_key = bucket_dt.replace(minute=0, second=0, microsecond=0) if bucket_type == "hour" else bucket_dt.date()
+                counter = bucketed.get(bucket_key)
+                pts = (counter.get("message", 0.0) + counter.get("voice", 0.0)) if counter else 0.0
+                raw_points.append(pts)
 
-                raw_points = []
-                for offset in range(step_count + rolling_window_size):
-                    bucket_dt = history_start + (step_delta * offset)
-                    bucket_key = bucket_dt.replace(minute=0, second=0, microsecond=0) if bucket_type == "hour" else bucket_dt.date()
-                    counter = bucketed.get(bucket_key)
-                    pts = (counter.get("message", 0) * point_weight("message")) + (counter.get("voice", 0) * point_weight("voice")) if counter else 0.0
-                    raw_points.append(pts)
-
-                r_points = []
-                r_total = 0.0
-                for idx, p in enumerate(raw_points):
-                    r_total += p
-                    if idx >= rolling_window_size:
-                        r_total -= raw_points[idx - rolling_window_size]
-                    if idx >= rolling_window_size:
-                        r_points.append(r_total)
-                return r_points[:step_count]
+            r_points = []
+            r_total = 0.0
+            for idx, p in enumerate(raw_points):
+                r_total += p
+                if idx >= rolling_window_size:
+                    r_total -= raw_points[idx - rolling_window_size]
+                if idx >= rolling_window_size:
+                    r_points.append(r_total)
+            return r_points[:step_count]
 
         target_rolling = compute_rolling(target)
         comp_rolling = compute_rolling(comp_target) if comp_target else []
@@ -1450,7 +2014,6 @@ class Activity(commands.GroupCog, name="activity", description="Dexel Activity T
             await interaction.followup.send(view=view)
             return
 
-        # Cerberus Matplotlib Graph Rendering Logic
         role_tiers = sorted(activity_cache.role_tiers.get(guild.id, {}).items(), key=lambda x: x[1])
         role_object_data = [
             (req, guild.get_role(r_id))
@@ -1458,81 +2021,14 @@ class Activity(commands.GroupCog, name="activity", description="Dexel Activity T
             if guild.get_role(r_id)
         ]
 
-        fig: plt.Figure = plt.figure()
-        ax: plt.Axes = fig.subplots()
-
-        # Plot line for target user
-        x_values = list(range(len(target_rolling)))
-        ax.plot(
-            x_values,
+        buf = await asyncio.to_thread(
+            _render_activity_chart,
+            target.display_name,
             target_rolling,
-            'k-',
-            label=target.display_name,
-            color=(0.0, 0.0, 0.0)  # Black line
+            comp_target.display_name if comp_target else None,
+            comp_rolling if comp_target else None,
+            role_object_data,
         )
-
-        # Plot line for compare user if provided
-        if comp_target and comp_rolling:
-            x_values_comp = list(range(len(comp_rolling)))
-            ax.plot(
-                x_values_comp,
-                comp_rolling,
-                'k--',
-                label=comp_target.display_name,
-                color=(0.2, 0.2, 0.8)  # Blue dashed line
-            )
-            fig.legend(loc="upper left")
-
-        MINOR_AXIS_STOP = 50
-        max_points = max(all_points)
-
-        if role_object_data:
-            graph_height = max([
-                role_object_data[-1][0] + MINOR_AXIS_STOP,
-                math.ceil((max_points + 1) / MINOR_AXIS_STOP) * MINOR_AXIS_STOP
-            ])
-        else:
-            graph_height = math.ceil((max_points + 1) / MINOR_AXIS_STOP) * MINOR_AXIS_STOP
-
-        max_x = max(len(target_rolling), len(comp_rolling) if comp_rolling else 0)
-        ax.axis([0, max_x, 0, graph_height])
-        ax.axis('off')
-        ax.grid(True)
-
-        # Draw Cerberus filled colored horizontal tier bands (axhspan)
-        for zorder, tier in zip(
-            range(-100, -100 + (len(role_object_data) * 2), 2),
-            role_object_data
-        ):
-            tier_req = tier[0]
-            tier_role = tier[1]
-            role_hex = f"{tier_role.color.value or 0xffffff:0>6X}" if (tier_role and getattr(tier_role, "color", None) is not None) else "FFFFFF"
-            rgb = tuple(int(role_hex[x:x+2], 16) / 255 for x in (0, 2, 4))
-
-            ax.axhspan(
-                tier_req,
-                graph_height,
-                facecolor=rgb,
-                zorder=zorder,
-            )
-            ax.axhspan(
-                tier_req,
-                tier_req + 1,
-                facecolor="#000000",
-                zorder=zorder + 1,
-            )
-
-        fig.tight_layout()
-
-        buf = io.BytesIO()
-        fig.savefig(
-            buf,
-            bbox_inches='tight',
-            pad_inches=0,
-            format='png',
-        )
-        buf.seek(0)
-        plt.close(fig)
 
         file = discord.File(buf, filename="activity.png")
 
@@ -1547,12 +2043,13 @@ class Activity(commands.GroupCog, name="activity", description="Dexel Activity T
                 f"showing average activity over each {guild_window} day period."
             )
 
-        view = create_v2_card_view(
+        embed = create_card(
             title="📈 Activity Progression Graph",
             description=msg,
-            accent_color=COLOR_DEFAULT,
+            image_url="attachment://activity.png",
+            color=COLOR_DEFAULT,
         )
-        await interaction.followup.send(file=file, view=view)
+        await interaction.followup.send(file=file, embed=embed)
 
     # --- Comprehensive Interactive Config Dashboard ---
     @app_commands.command(name="config", description="Interactive control panel for activity tracking & role tiers")

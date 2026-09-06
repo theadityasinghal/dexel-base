@@ -54,9 +54,9 @@ def build_automod_trigger(
     elif t_type in ("preset", "keyword_preset", "presets"):
         preset_enums = []
         preset_map = {
-            "profanity": discord.AutoModPresetType.profanity,
-            "sexual_content": discord.AutoModPresetType.sexual_content,
-            "slurs": discord.AutoModPresetType.slurs,
+            "profanity": discord.AutoModPresets.profanity,
+            "sexual_content": discord.AutoModPresets.sexual_content,
+            "slurs": discord.AutoModPresets.slurs,
         }
         for p in (presets or ["profanity", "slurs"]):
             p_clean = p.lower().strip()
@@ -64,7 +64,7 @@ def build_automod_trigger(
                 preset_enums.append(preset_map[p_clean])
         return discord.AutoModTrigger(
             type=discord.AutoModRuleTriggerType.keyword_preset,
-            presets=preset_enums or [discord.AutoModPresetType.profanity],
+            presets=preset_enums or [discord.AutoModPresets.profanity],
         )
     else:
         return discord.AutoModTrigger(

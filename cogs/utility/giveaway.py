@@ -12,10 +12,19 @@ from discord.ext import commands, tasks
 
 from utils.activity_cache import activity_cache
 from utils.db import DatabaseManager
+
+import hyperparams
 from utils.decorators import require_bot_in_guild
 from utils.rate_limiter import command_cooldown
-import hyperparams
-from utils.ui import COLOR_DEFAULT, ModernV2LayoutView, create_v2_card_view
+from utils.ui import (
+    COLOR_DEFAULT,
+    EMOJI_GIFT,
+    EMOJI_REPLY,
+    EMOJI_REPLYCONT,
+    ModernV2LayoutView,
+    create_v2_card_view,
+    get_random_giveaway_color,
+)
 
 logger = logging.getLogger("dexel.giveaway")
 
@@ -26,7 +35,10 @@ def parse_duration(duration_str: str) -> Optional[timedelta]:
     if clean_str.startswith("+") or clean_str.startswith("-"):
         clean_str = clean_str[1:]
 
-    pattern = re.compile(r"^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$", re.IGNORECASE)
+    pattern = re.compile(
+        r"^(?:(\d+)\s*d)?\s*,?\s*(?:(\d+)\s*h)?\s*,?\s*(?:(\d+)\s*m)?\s*,?\s*(?:(\d+)\s*s)?$",
+        re.IGNORECASE,
+    )
     match = pattern.match(clean_str.strip())
     if not match or not any(match.groups()):
         return None
@@ -130,17 +142,17 @@ def build_dm_entry_embed(
     return dm_embed
 
 
-def build_giveaway_embed(
+def build_giveaway_container(
     giveaway: dict,
     entry_count: int,
     is_ended: bool = False,
     winners: Optional[List[int]] = None,
-) -> discord.Embed:
-    """Constructs a clean, modern giveaway embed with progress bars, format details, and clear eligibility status."""
+) -> discord.ui.Container:
+    """Constructs a clean, modern Discord Components V2 Container for a giveaway."""
     prize = giveaway["prize"]
     host_id = giveaway["host_id"]
-    winner_count = giveaway["winner_count"]
-    ends_at = giveaway["ends_at"]
+    winner_count = giveaway.get("winner_count", 1)
+    ends_at = giveaway.get("ends_at")
     status = giveaway.get("status", "active")
     giveaway_type = giveaway.get("giveaway_type", "standard")
     max_participants = giveaway.get("max_participants")
@@ -149,7 +161,6 @@ def build_giveaway_embed(
     blocked_role_id = giveaway.get("blocked_role_id")
     min_account_age = giveaway.get("min_account_age", 0)
     min_server_age = giveaway.get("min_server_age", 0)
-    created_at = giveaway.get("created_at")
     decision_deadline = giveaway.get("decision_deadline")
 
     # Parse JSON fields if raw strings
@@ -167,76 +178,67 @@ def build_giveaway_embed(
         except Exception:
             custom_rules = []
 
+    if winners is None:
+        raw_w = giveaway.get("winners") or []
+        if isinstance(raw_w, str):
+            try:
+                winners = json.loads(raw_w)
+            except Exception:
+                winners = []
+        elif isinstance(raw_w, list):
+            winners = raw_w
+        else:
+            winners = []
+
     now = datetime.now(timezone.utc)
-
-    # Determine Embed Colors & Title
-    if is_ended or status in ("ended", "cancelled"):
-        if winners and len(winners) > 0:
-            color = COLOR_DEFAULT
-            title = f"GIVEAWAY ENDED • {prize}"
-        elif status == "cancelled":
-            color = COLOR_DEFAULT
-            title = f"GIVEAWAY CANCELLED • {prize}"
-        else:
-            color = COLOR_DEFAULT
-            title = f"GIVEAWAY ENDED • {prize}"
-    elif status == "decision_pending":
-        color = COLOR_DEFAULT
-        title = f"SPLIT OR STEAL • FINAL ROUND • {prize}"
-    elif status == "paused":
-        color = COLOR_DEFAULT
-        title = f"GIVEAWAY PAUSED • {prize}"
-    else:
-        if giveaway_type == "split_or_steal":
-            color = COLOR_DEFAULT
-            title = f"SPLIT OR STEAL GIVEAWAY • {prize}"
-        else:
-            color = COLOR_DEFAULT
-            title = f"GIVEAWAY • {prize}"
-
-    embed = discord.Embed(title=title, color=color)
-
-    # Details Field
-    format_label = "Split or Steal (Game Theory, 2 Finalists)" if giveaway_type == "split_or_steal" else f"{winner_count} Winner(s)"
-    from utils.ui import EMOJI_REPLY, EMOJI_REPLYCONT
-    embed.add_field(
-        name="Details",
-        value=f"{EMOJI_REPLYCONT} **Prize:** {prize}\n{EMOJI_REPLYCONT} **Winners / Format:** {format_label}\n{EMOJI_REPLY} **Hosted By:** <@{host_id}>",
-        inline=False,
-    )
-
-    # Split or Steal Game Theory Rules Explanation Field
-    if giveaway_type == "split_or_steal":
-        game_theory_items = [
-            "**Both Split:** Shared Victory! The prize is split equally (50% / 50%).",
-            "**Steal vs Split:** Betrayal! The Stealer takes 100% of the prize; the Splitter gets 0%.",
-            "**Both Steal:** Mutual Destruction! Greed penalty—both lose and nobody gets the prize!",
-        ]
-        gt_lines = [
-            f"{EMOJI_REPLY if i == len(game_theory_items) - 1 else EMOJI_REPLYCONT} {item}"
-            for i, item in enumerate(game_theory_items)
-        ]
-        embed.add_field(
-            name="Game Theory Format Rules",
-            value="Based on the classic *Prisoner's Dilemma*, 2 finalists are drawn at conclusion. Each secretly chooses **Split** or **Steal** in DMs:\n" + "\n".join(gt_lines),
-            inline=False,
-        )
-
-    # Duration & Status Field
     if isinstance(ends_at, datetime):
         ts = int(ends_at.timestamp())
     else:
         ts = int(now.timestamp())
 
+    # Accent color
+    color_val = giveaway.get("color")
+    if color_val is not None:
+        accent_color = discord.Color(color_val)
+    else:
+        accent_color = get_random_giveaway_color(giveaway.get("giveaway_id"))
+
+    # Title text (clean, punchy, no repeated prize in title)
     if is_ended or status in ("ended", "cancelled"):
-        status_text = f"**Status:** Ended (<t:{ts}:F>)"
-        if winners:
-            winner_mentions = ", ".join(f"<@{w}>" for w in winners)
-            status_text += f"\n{EMOJI_REPLY} **Winners:** {winner_mentions}"
-        elif status == "cancelled":
-            status_text += f"\n{EMOJI_REPLY} **Winners:** Giveaway was cancelled by host."
+        if status == "cancelled":
+            title_text = "### 🚫 Giveaway Cancelled"
         else:
-            status_text += f"\n{EMOJI_REPLY} **Winners:** No eligible participants or mutual steal."
+            title_text = f"### {EMOJI_GIFT} Giveaway Ended"
+    elif status == "decision_pending":
+        title_text = f"### {EMOJI_GIFT} Split or Steal — Finalists Deciding"
+    elif status == "decision_expired":
+        title_text = "### ⏰ Split or Steal — Decision Expired"
+    elif status == "paused":
+        title_text = "### ⏸️ Giveaway Paused"
+    else:
+        if giveaway_type == "split_or_steal":
+            title_text = f"### {EMOJI_GIFT} Split or Steal Giveaway"
+        else:
+            title_text = f"### {EMOJI_GIFT} Giveaway"
+
+    format_label = "Split or Steal (2 Finalists)" if giveaway_type == "split_or_steal" else f"{winner_count} Winner(s)"
+
+    # Body lines - clear, easy on the eyes, no redundant "Details" heading
+    body_lines = [f"**Prize:** {prize}"]
+
+    info_items = [
+        f"**Hosted By:** <@{host_id}>",
+    ]
+
+    if is_ended or status in ("ended", "cancelled"):
+        info_items.append(f"**Ended:** <t:{ts}:R> (<t:{ts}:F>)")
+        if winners and len(winners) > 0:
+            winner_mentions = ", ".join(f"<@{w}>" for w in winners)
+            info_items.append(f"**Winner(s):** {winner_mentions}")
+        elif status == "cancelled":
+            info_items.append("**Winner(s):** Cancelled by host")
+        else:
+            info_items.append("**Winner(s):** No eligible participants")
     elif status == "decision_pending":
         raw_finalists = giveaway.get("winners") or []
         if isinstance(raw_finalists, str):
@@ -245,77 +247,89 @@ def build_giveaway_embed(
             except Exception:
                 raw_finalists = []
         finalist_str = " & ".join(f"<@{f}>" for f in raw_finalists) if raw_finalists else "Finalists drawn"
-        
         dead_ts = int(decision_deadline.timestamp()) if isinstance(decision_deadline, datetime) else ts
-        status_text = (
-            f"**Status:** 🎭 **Finalists Deciding**\n"
-            f"{EMOJI_REPLYCONT} **Finalists:** {finalist_str}\n"
-            f"{EMOJI_REPLY} **Decision Deadline:** <t:{dead_ts}:F> (<t:{dead_ts}:R>)\n"
-            f"*Both finalists have been sent private decision prompts via DM. Awaiting their secret choices...*"
-        )
+        info_items.append(f"**Finalists:** {finalist_str}")
+        info_items.append(f"**Decision Deadline:** <t:{dead_ts}:R> (<t:{dead_ts}:F>)")
+    elif status == "decision_expired":
+        info_items.append("**Status:** Decision expired (Awaiting host reroll)")
     elif status == "paused":
-        status_text = f"**Status:** ⏸️ **Paused** (Timer is temporarily frozen)\n{EMOJI_REPLY} **Participants:** {entry_count}"
+        info_items.append(f"**Winners / Format:** {format_label}")
         if max_participants:
-            status_text += f" / {max_participants} (Cap)"
+            info_items.append(f"**Participants:** {entry_count} / {max_participants} (Cap)")
+        info_items.append("**Status:** Paused (Timer is frozen)")
     else:
-        status_text = f"**Ends:** <t:{ts}:F> (<t:{ts}:R>)\n{EMOJI_REPLY if not max_participants else EMOJI_REPLYCONT} **Participants:** {entry_count}"
+        info_items.append(f"**Winners / Format:** {format_label}")
         if max_participants:
-            status_text += f" / {max_participants} (Cap)"
+            info_items.append(f"**Participants:** {entry_count} / {max_participants} (Cap)")
+        info_items.append(f"**Ends:** <t:{ts}:R> (<t:{ts}:F>)")
 
-        # Progress Bars (Time & Max Participants)
-        progress_lines = []
-        if isinstance(created_at, datetime) and isinstance(ends_at, datetime):
-            if created_at.tzinfo is None:
-                created_at = created_at.replace(tzinfo=timezone.utc)
-            if ends_at.tzinfo is None:
-                ends_at = ends_at.replace(tzinfo=timezone.utc)
+    for i, it in enumerate(info_items):
+        prefix = EMOJI_REPLY if i == len(info_items) - 1 else EMOJI_REPLYCONT
+        body_lines.append(f"{prefix} {it}")
 
-            total_duration = (ends_at - created_at).total_seconds()
-            if total_duration > 0:
-                elapsed = (now - created_at).total_seconds()
-                time_pct = elapsed / total_duration
-                progress_lines.append(f"⏱️ **Time Elapsed:** {render_progress_bar(time_pct)}")
-
-        if max_participants and max_participants > 0:
-            cap_pct = entry_count / max_participants
-            progress_lines.append(f"👥 **Capacity:** {render_progress_bar(cap_pct)} ({entry_count}/{max_participants})")
-
-        if progress_lines:
-            status_text += "\n" + "\n".join(progress_lines)
-
-    embed.add_field(name="Duration & Status", value=status_text, inline=False)
-
-    # Requirements & Eligibility Field
+    # Requirements block: ONLY show if real restrictions exist!
     req_items = []
     if required_role_id:
         req_items.append(f"**Required Role:** <@&{required_role_id}>")
     if blocked_role_id:
         req_items.append(f"**Blocked Role:** 🚫 <@&{blocked_role_id}>")
     if min_points > 0:
-        req_items.append(f"**Minimum Activity Points:** `{min_points} pts` (Last 30 Days)")
+        req_items.append(f"**Activity Points:** `{min_points} pts` (Last 30 Days)")
     if min_account_age > 0:
-        req_items.append(f"**Minimum Account Age:** `{min_account_age} days`")
+        req_items.append(f"**Account Age:** `{min_account_age}+ days`")
     if min_server_age > 0:
-        req_items.append(f"**Minimum Server Membership:** `{min_server_age} days`")
-    req_items.append("**Direct Messages (DMs):** Must be enabled in Server Privacy Settings")
-
+        req_items.append(f"**Server Membership:** `{min_server_age}+ days`")
     if ticket_mults:
         mult_strs = [f"<@&{r_id}> ({m}x)" for r_id, m in ticket_mults.items()]
-        req_items.append(f"**Ticket Multipliers:** {', '.join(mult_strs)}")
+        req_items.append(f"**Multipliers:** {', '.join(mult_strs)}")
 
     if req_items:
-        formatted_reqs = [
-            f"{EMOJI_REPLY if i == len(req_items) - 1 else EMOJI_REPLYCONT} {item}"
-            for i, item in enumerate(req_items)
-        ]
-        embed.add_field(name="Requirements & Eligibility", value="\n".join(formatted_reqs), inline=False)
+        body_lines.append("\n**Requirements**")
+        for i, item in enumerate(req_items):
+            prefix = EMOJI_REPLY if i == len(req_items) - 1 else EMOJI_REPLYCONT
+            body_lines.append(f"{prefix} {item}")
 
-    # Custom Rules Field
+    # Split or Steal Game Theory rules
+    if giveaway_type == "split_or_steal" and not is_ended and status == "active":
+        gt_items = [
+            "**Both Split:** 50% / 50% shared victory",
+            "**Steal vs Split:** Stealer takes 100%, Splitter 0%",
+            "**Both Steal:** Mutual loss, nobody wins",
+        ]
+        body_lines.append("\n**Game Theory Rules**")
+        for i, it in enumerate(gt_items):
+            prefix = EMOJI_REPLY if i == len(gt_items) - 1 else EMOJI_REPLYCONT
+            body_lines.append(f"{prefix} {it}")
+
+    # Custom rules
     if custom_rules:
-        rules_text = "\n".join(f"{idx+1}. {rule}" for idx, rule in enumerate(custom_rules[:5]))
-        embed.add_field(name="Custom Instructions", value=rules_text, inline=False)
+        body_lines.append("\n**Instructions**")
+        for idx, rule in enumerate(custom_rules[:5], 1):
+            body_lines.append(f"{idx}. {rule}")
 
     giveaway_id = giveaway.get("giveaway_id", "N/A")
+
+    container = discord.ui.Container(accent_color=accent_color)
+    container.add_item(discord.ui.TextDisplay(title_text))
+    container.add_item(discord.ui.TextDisplay("\n".join(body_lines)))
+    container.add_item(discord.ui.Separator(visible=True))
+    container.add_item(discord.ui.TextDisplay(f"-# Giveaway ID: {giveaway_id} • Dexel Giveaways"))
+    return container
+
+
+def build_giveaway_embed(
+    giveaway: dict,
+    entry_count: int,
+    is_ended: bool = False,
+    winners: Optional[List[int]] = None,
+) -> discord.Embed:
+    """Legacy compatibility helper returning an embed."""
+    prize = giveaway.get("prize", "Giveaway")
+    title = f"Giveaway • {prize}" if not is_ended else f"Giveaway Ended • {prize}"
+    color_val = giveaway.get("color")
+    color = discord.Color(color_val) if color_val is not None else get_random_giveaway_color(giveaway.get("giveaway_id"))
+    giveaway_id = giveaway.get("giveaway_id", "N/A")
+    embed = discord.Embed(title=title, color=color)
     embed.set_footer(text=f"Giveaway ID: {giveaway_id} • Dexel Giveaways")
     return embed
 
@@ -327,10 +341,16 @@ def build_giveaway_embed(
 class ParticipantsPaginator(ModernV2LayoutView):
     """Ephemeral paginated list of participants and their ticket weights using Components V2."""
 
-    def __init__(self, entries: List[dict], author_id: int) -> None:
-        super().__init__(timeout=60.0)
+    def __init__(
+        self,
+        entries: List[dict],
+        author_id: int,
+        accent_color: Optional[discord.Color] = None,
+    ) -> None:
+        super().__init__(timeout=300.0)
         self.entries = entries
         self.author_id = author_id
+        self.accent_color = accent_color or COLOR_DEFAULT
         self.page = 0
         self.per_page = 10
         self.max_pages = max(1, (len(entries) + self.per_page - 1) // self.per_page)
@@ -338,8 +358,8 @@ class ParticipantsPaginator(ModernV2LayoutView):
 
     def _build_layout(self) -> None:
         self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-        container.add_item(discord.ui.TextDisplay(f"## Participants ({len(self.entries)} total)"))
+        container = discord.ui.Container(accent_color=self.accent_color)
+        container.add_item(discord.ui.TextDisplay(f"### {EMOJI_GIFT} Participants ({len(self.entries)} total)"))
 
         if not self.entries:
             container.add_item(discord.ui.TextDisplay("No participants have entered yet."))
@@ -394,18 +414,26 @@ class ParticipantsPaginator(ModernV2LayoutView):
 class ConfirmLeaveView(ModernV2LayoutView):
     """Ephemeral confirmation view allowing users to withdraw from a giveaway."""
 
-    def __init__(self, giveaway_id: int, user_id: int, parent_view: Optional["GiveawayView"], main_message: Optional[discord.Message]) -> None:
-        super().__init__(timeout=60.0)
+    def __init__(
+        self,
+        giveaway_id: int,
+        user_id: int,
+        parent_view: Optional["GiveawayView"],
+        main_message: Optional[discord.Message],
+        accent_color: Optional[discord.Color] = None,
+    ) -> None:
+        super().__init__(timeout=300.0)
         self.giveaway_id = giveaway_id
         self.user_id = user_id
         self.parent_view = parent_view
         self.main_message = main_message
+        self.accent_color = accent_color or COLOR_DEFAULT
         self._build_layout()
 
     def _build_layout(self) -> None:
         self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-        container.add_item(discord.ui.TextDisplay("## Confirm Withdrawal"))
+        container = discord.ui.Container(accent_color=self.accent_color)
+        container.add_item(discord.ui.TextDisplay("### Confirm Withdrawal"))
         container.add_item(discord.ui.TextDisplay("Are you sure you want to withdraw your entry from this giveaway?"))
         container.add_item(discord.ui.Separator(visible=True))
 
@@ -429,18 +457,27 @@ class ConfirmLeaveView(ModernV2LayoutView):
         removed = await db.remove_giveaway_entry(self.giveaway_id, self.user_id)
         if removed:
             new_count = await db.get_giveaway_entry_count(self.giveaway_id)
-            if self.parent_view:
-                self.parent_view.update_buttons(new_count)
-
             giveaway = await db.get_giveaway(self.giveaway_id)
+            if self.parent_view:
+                self.parent_view.update_buttons(new_count, giveaway=dict(giveaway) if giveaway else None)
+
             if giveaway and self.main_message:
-                embed = build_giveaway_embed(dict(giveaway), new_count)
+                view = GiveawayView(
+                    self.giveaway_id,
+                    new_count,
+                    is_paused=(giveaway.get("status") == "paused"),
+                    giveaway=dict(giveaway),
+                )
                 try:
-                    await self.main_message.edit(embed=embed, view=self.parent_view)
+                    await self.main_message.edit(embed=None, view=view)
                 except Exception as e:
                     logger.warning(f"Could not edit message on leave: {e}")
 
-            left_view = create_v2_card_view("Giveaway Left", "You have successfully withdrawn your entry from the giveaway.")
+            left_view = create_v2_card_view(
+                "Giveaway Left",
+                "You have successfully withdrawn your entry from the giveaway.",
+                accent_color=self.accent_color,
+            )
             await interaction.edit_original_response(view=left_view)
         else:
             await interaction.followup.send("You are no longer in this giveaway.", ephemeral=True)
@@ -464,6 +501,7 @@ class GiveawayDMEntryView(ModernV2LayoutView):
         total_tickets: int = 1,
         total_entrants: int = 1,
         ends_str: str = "Ongoing",
+        accent_color: Optional[discord.Color] = None,
     ) -> None:
         super().__init__(timeout=None)
         self.giveaway_id = giveaway_id
@@ -479,12 +517,13 @@ class GiveawayDMEntryView(ModernV2LayoutView):
         self.total_tickets = total_tickets
         self.total_entrants = total_entrants
         self.ends_str = ends_str
+        self.accent_color = accent_color or COLOR_DEFAULT
         self._build_layout()
 
     def _build_layout(self) -> None:
         self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-        container.add_item(discord.ui.TextDisplay(f"## Giveaway Entry Confirmed • {self.prize}"))
+        container = discord.ui.Container(accent_color=self.accent_color)
+        container.add_item(discord.ui.TextDisplay(f"### {EMOJI_GIFT} Giveaway Entry Confirmed"))
         container.add_item(
             discord.ui.TextDisplay(
                 f"You have successfully entered the giveaway for **{self.prize}** in **{self.guild_name}**!\n\n"
@@ -494,14 +533,19 @@ class GiveawayDMEntryView(ModernV2LayoutView):
         container.add_item(discord.ui.Separator(visible=True))
 
         ch_str = f"<#{self.channel_id}>" if self.channel_id else "Server Channel"
-        lines = [
-            f"• **Prize:** {self.prize}",
-            f"• **Server & Channel:** **{self.guild_name}** ({ch_str})",
-            f"• **Format:** {self.format_desc}",
-            f"• **Your Tickets:** **{self.tickets} ticket(s)** ({self.mult_info})",
-            f"• **Live Estimated Odds:** **{self.pct}%** (approx. 1 in {self.ratio if self.ratio > 0 else 'N/A'})\n  *(Total Pool: {self.total_tickets} tickets across {self.total_entrants} entrant(s))*",
-            f"• **Giveaway Ends:** {self.ends_str}",
+        info_items = [
+            f"**Prize:** {self.prize}",
+            f"**Server & Channel:** **{self.guild_name}** ({ch_str})",
+            f"**Format:** {self.format_desc}",
+            f"**Your Tickets:** **{self.tickets} ticket(s)** ({self.mult_info})",
+            f"**Live Estimated Odds:** **{self.pct}%** (approx. 1 in {self.ratio if self.ratio > 0 else 'N/A'})\n*(Total Pool: {self.total_tickets} tickets across {self.total_entrants} entrant(s))*",
+            f"**Ends:** {self.ends_str}",
         ]
+        lines = []
+        for i, it in enumerate(info_items):
+            prefix = EMOJI_REPLY if i == len(info_items) - 1 else EMOJI_REPLYCONT
+            lines.append(f"{prefix} {it}")
+
         container.add_item(discord.ui.TextDisplay("\n".join(lines)))
         container.add_item(discord.ui.Separator(visible=True))
 
@@ -528,7 +572,11 @@ class GiveawayDMEntryView(ModernV2LayoutView):
 
         removed = await db.remove_giveaway_entry(self.giveaway_id, self.user_id)
         if removed:
-            left_view = create_v2_card_view("Withdrawn from Giveaway", "You have successfully left this giveaway. Your entry has been removed from the pool.")
+            left_view = create_v2_card_view(
+                "Withdrawn from Giveaway",
+                "You have successfully left this giveaway. Your entry has been removed from the pool.",
+                accent_color=self.accent_color,
+            )
             await interaction.edit_original_response(view=left_view)
             giveaway = await db.get_giveaway(self.giveaway_id)
             if giveaway:
@@ -538,9 +586,13 @@ class GiveawayDMEntryView(ModernV2LayoutView):
                     try:
                         msg = await channel.fetch_message(giveaway["message_id"])
                         new_count = await db.get_giveaway_entry_count(self.giveaway_id)
-                        main_embed = build_giveaway_embed(dict(giveaway), new_count)
-                        view = GiveawayView(self.giveaway_id, new_count, is_paused=(giveaway.get("status") == "paused"))
-                        await msg.edit(embed=main_embed, view=view)
+                        view = GiveawayView(
+                            self.giveaway_id,
+                            new_count,
+                            is_paused=(giveaway.get("status") == "paused"),
+                            giveaway=dict(giveaway),
+                        )
+                        await msg.edit(embed=None, view=view)
                     except Exception:
                         pass
         else:
@@ -563,8 +615,9 @@ class GiveawayEntryResultView(ModernV2LayoutView):
         new_count: int,
         parent_view: "GiveawayView",
         main_message: discord.Message,
+        accent_color: Optional[discord.Color] = None,
     ) -> None:
-        super().__init__(timeout=120.0)
+        super().__init__(timeout=300.0)
         self.giveaway_id = giveaway_id
         self.user_id = user_id
         self.prize = prize
@@ -576,12 +629,13 @@ class GiveawayEntryResultView(ModernV2LayoutView):
         self.new_count = new_count
         self.parent_view = parent_view
         self.main_message = main_message
+        self.accent_color = accent_color or COLOR_DEFAULT
         self._build_layout()
 
     def _build_layout(self) -> None:
         self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-        container.add_item(discord.ui.TextDisplay(f"## Entry Confirmed • {self.prize}"))
+        container = discord.ui.Container(accent_color=self.accent_color)
+        container.add_item(discord.ui.TextDisplay(f"### {EMOJI_GIFT} Entry Confirmed • {self.prize}"))
         container.add_item(
             discord.ui.TextDisplay(
                 "You are officially entered into this giveaway! An official receipt with your live odds and ticket breakdown has been sent to your DMs."
@@ -589,11 +643,15 @@ class GiveawayEntryResultView(ModernV2LayoutView):
         )
         container.add_item(discord.ui.Separator(visible=True))
 
-        lines = [
-            f"• **Tickets Assigned:** **{self.tickets} ticket(s)** ({self.mult_info})",
-            f"• **Live Odds:** **{self.pct}%** (approx. 1 in {self.ratio if self.ratio > 0 else 'N/A'})\n  *(Total Pool: {self.projected_tickets} tickets across {self.new_count} entrant(s))*",
-            "• **Verified Requirements:** DMs Open, Age & Roles verified.",
+        info_items = [
+            f"**Tickets Assigned:** **{self.tickets} ticket(s)** ({self.mult_info})",
+            f"**Live Odds:** **{self.pct}%** (approx. 1 in {self.ratio if self.ratio > 0 else 'N/A'})\n*(Total Pool: {self.projected_tickets} tickets across {self.new_count} entrant(s))*",
         ]
+        lines = []
+        for i, it in enumerate(info_items):
+            prefix = EMOJI_REPLY if i == len(info_items) - 1 else EMOJI_REPLYCONT
+            lines.append(f"{prefix} {it}")
+
         container.add_item(discord.ui.TextDisplay("\n".join(lines)))
         container.add_item(discord.ui.Separator(visible=True))
 
@@ -614,34 +672,54 @@ class GiveawayEntryResultView(ModernV2LayoutView):
         await self.parent_view.render_odds_panel(interaction)
 
     async def leave_callback(self, interaction: discord.Interaction) -> None:
-        confirm_view = ConfirmLeaveView(self.giveaway_id, self.user_id, self.parent_view, self.main_message)
+        confirm_view = ConfirmLeaveView(
+            self.giveaway_id,
+            self.user_id,
+            self.parent_view,
+            self.main_message,
+            accent_color=self.accent_color,
+        )
         await interaction.response.edit_message(view=confirm_view)
 
 
 class GiveawayAlreadyEnteredView(ModernV2LayoutView):
     """Components V2 Ephemeral view shown when an entered user clicks Enter again."""
 
-    def __init__(self, giveaway_id: int, user_id: int, ticket_count: int, parent_view: "GiveawayView", main_message: discord.Message) -> None:
-        super().__init__(timeout=120.0)
+    def __init__(
+        self,
+        giveaway_id: int,
+        user_id: int,
+        ticket_count: int,
+        parent_view: "GiveawayView",
+        main_message: discord.Message,
+        accent_color: Optional[discord.Color] = None,
+    ) -> None:
+        super().__init__(timeout=300.0)
         self.giveaway_id = giveaway_id
         self.user_id = user_id
         self.ticket_count = ticket_count
         self.parent_view = parent_view
         self.main_message = main_message
+        self.accent_color = accent_color or COLOR_DEFAULT
         self._build_layout()
 
     def _build_layout(self) -> None:
         self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-        container.add_item(discord.ui.TextDisplay("## You are Already Entered!"))
-        container.add_item(
-            discord.ui.TextDisplay(
-                f"You have already entered this giveaway with **{self.ticket_count} ticket(s)**.\n\n"
-                "• Click **View My Odds** below to view your full ticket breakdown and live odds.\n"
-                "• If you recently earned a booster or leveling role, click **View My Odds** ➔ **Re-enter Giveaway** to update your tickets!\n"
-                "• Click **Leave Giveaway** if you wish to withdraw."
-            )
-        )
+        container = discord.ui.Container(accent_color=self.accent_color)
+        container.add_item(discord.ui.TextDisplay(f"### {EMOJI_GIFT} Already Entered"))
+
+        items = [
+            f"**Current Entries:** **{self.ticket_count} ticket(s)**",
+            "Click **View My Odds** below for live win probabilities and ticket multipliers.",
+            "Earned new roles? Click **View My Odds** ➔ **Re-enter Giveaway** to refresh.",
+            "Click **Leave Giveaway** anytime to withdraw from the pool.",
+        ]
+        lines = []
+        for i, it in enumerate(items):
+            prefix = EMOJI_REPLY if i == len(items) - 1 else EMOJI_REPLYCONT
+            lines.append(f"{prefix} {it}")
+
+        container.add_item(discord.ui.TextDisplay("\n".join(lines)))
         container.add_item(discord.ui.Separator(visible=True))
 
         row = discord.ui.ActionRow()
@@ -661,7 +739,13 @@ class GiveawayAlreadyEnteredView(ModernV2LayoutView):
         await self.parent_view.render_odds_panel(interaction)
 
     async def leave_callback(self, interaction: discord.Interaction) -> None:
-        confirm_view = ConfirmLeaveView(self.giveaway_id, self.user_id, self.parent_view, self.main_message)
+        confirm_view = ConfirmLeaveView(
+            self.giveaway_id,
+            self.user_id,
+            self.parent_view,
+            self.main_message,
+            accent_color=self.accent_color,
+        )
         await interaction.response.edit_message(view=confirm_view)
 
 
@@ -678,8 +762,9 @@ class GiveawayOddsView(ModernV2LayoutView):
         parent_view: "GiveawayView",
         main_message: discord.Message,
         is_entered: bool = True,
+        accent_color: Optional[discord.Color] = None,
     ) -> None:
-        super().__init__(timeout=120.0)
+        super().__init__(timeout=300.0)
         self.giveaway_id = giveaway_id
         self.user_id = user_id
         self.title_text = title_text
@@ -688,12 +773,13 @@ class GiveawayOddsView(ModernV2LayoutView):
         self.parent_view = parent_view
         self.main_message = main_message
         self.is_entered = is_entered
+        self.accent_color = accent_color or COLOR_DEFAULT
         self._build_layout()
 
     def _build_layout(self) -> None:
         self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-        container.add_item(discord.ui.TextDisplay(f"## {self.title_text}"))
+        container = discord.ui.Container(accent_color=self.accent_color)
+        container.add_item(discord.ui.TextDisplay(f"### {EMOJI_GIFT} {self.title_text}"))
         container.add_item(discord.ui.TextDisplay(self.desc_text))
         container.add_item(discord.ui.Separator(visible=True))
         container.add_item(discord.ui.TextDisplay(self.body_text))
@@ -757,10 +843,9 @@ class GiveawayOddsView(ModernV2LayoutView):
 
         # Refresh message embed
         new_count = await db.get_giveaway_entry_count(self.giveaway_id)
-        self.parent_view.update_buttons(new_count)
+        self.parent_view.update_buttons(new_count, giveaway=dict(giveaway))
         try:
-            main_embed = build_giveaway_embed(dict(giveaway), new_count)
-            await self.main_message.edit(embed=main_embed, view=self.parent_view)
+            await self.main_message.edit(embed=None, view=self.parent_view)
         except Exception:
             pass
 
@@ -770,11 +855,16 @@ class GiveawayOddsView(ModernV2LayoutView):
         winner_count = giveaway["winner_count"]
         pct, ratio = calculate_win_probability(tickets, total_tickets, winner_count)
 
-        mult_breakdown_str = "• Base: `1 ticket`\n"
+        mult_items = ["Base: `1 ticket`"]
         if role_matches:
-            mult_breakdown_str += "\n".join(f"• Role **{r_name}**: `{val}x multiplier`" for r_name, val in role_matches)
+            mult_items.extend(f"Role **{r_name}**: `{val}x multiplier`" for r_name, val in role_matches)
         else:
-            mult_breakdown_str += "• No active role multipliers matched."
+            mult_items.append("No active role multipliers matched.")
+
+        mult_lines = []
+        for i, it in enumerate(mult_items):
+            prefix = EMOJI_REPLY if i == len(mult_items) - 1 else EMOJI_REPLYCONT
+            mult_lines.append(f"{prefix} {it}")
 
         ends_at = giveaway.get("ends_at")
         ends_str = f"<t:{int(ends_at.timestamp())}:F> (<t:{int(ends_at.timestamp())}:R>)" if isinstance(ends_at, datetime) else "Ongoing"
@@ -788,12 +878,13 @@ class GiveawayOddsView(ModernV2LayoutView):
             channel_id=giveaway.get("channel_id"),
             format_desc=f"{giveaway.get('winner_count', 1)} Winner(s)",
             tickets=tickets,
-            mult_info=mult_breakdown_str,
+            mult_info="\n".join(mult_lines),
             pct=pct,
             ratio=ratio,
             total_tickets=total_tickets,
             total_entrants=new_count,
             ends_str=ends_str,
+            accent_color=self.accent_color,
         )
         try:
             await user.send(view=dm_view)
@@ -802,17 +893,30 @@ class GiveawayOddsView(ModernV2LayoutView):
 
         self.title_text = f"My Giveaway Passport • {giveaway['prize']}"
         self.desc_text = "Entry Re-evaluated & Successfully Updated! (Updated receipt sent to your DMs)"
-        self.body_text = (
-            f"• **Your Tickets:** **{tickets}** ticket(s)\n"
-            f"• **Pool Total:** **{total_tickets}** tickets ({len(entries_records)} entrants)\n"
-            f"• **Estimated Win Chance:** **{pct}%** (approx. 1 in {ratio if ratio > 0 else 'N/A'})\n"
-            f"• **Multiplier Breakdown:**\n{mult_breakdown_str}"
-        )
+
+        body_items = [
+            f"**Your Tickets:** **{tickets}** ticket(s)",
+            f"**Pool Total:** **{total_tickets}** tickets ({len(entries_records)} entrants)",
+            f"**Estimated Win Chance:** **{pct}%** (approx. 1 in {ratio if ratio > 0 else 'N/A'})",
+            f"**Multiplier Breakdown:**\n" + "\n".join(mult_lines),
+        ]
+        body_lines = []
+        for i, it in enumerate(body_items):
+            prefix = EMOJI_REPLY if i == len(body_items) - 1 else EMOJI_REPLYCONT
+            body_lines.append(f"{prefix} {it}")
+
+        self.body_text = "\n".join(body_lines)
         self._build_layout()
         await interaction.edit_original_response(view=self)
 
     async def leave_callback(self, interaction: discord.Interaction) -> None:
-        confirm_view = ConfirmLeaveView(self.giveaway_id, self.user_id, self.parent_view, self.main_message)
+        confirm_view = ConfirmLeaveView(
+            self.giveaway_id,
+            self.user_id,
+            self.parent_view,
+            self.main_message,
+            accent_color=self.accent_color,
+        )
         await interaction.response.edit_message(view=confirm_view)
 
     async def enter_now_callback(self, interaction: discord.Interaction) -> None:
@@ -822,27 +926,43 @@ class GiveawayOddsView(ModernV2LayoutView):
 class SplitOrStealDMView(ModernV2LayoutView):
     """Components V2 Interactive decision view sent to the 2 finalists in DMs."""
 
-    def __init__(self, giveaway_id: int, user_id: int, cog: "Giveaway", prize: str = "Prize", guild_name: str = "the server") -> None:
+    def __init__(
+        self,
+        giveaway_id: int,
+        user_id: int,
+        cog: "Giveaway",
+        prize: str = "Prize",
+        guild_name: str = "the server",
+        accent_color: Optional[discord.Color] = None,
+    ) -> None:
         super().__init__(timeout=None)
         self.giveaway_id = giveaway_id
         self.user_id = user_id
         self.cog = cog
         self.prize = prize
         self.guild_name = guild_name
+        self.accent_color = accent_color or COLOR_DEFAULT
         self._build_layout()
 
     def _build_layout(self) -> None:
         self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-        container.add_item(discord.ui.TextDisplay("## Split or Steal — Final Decision"))
+        container = discord.ui.Container(accent_color=self.accent_color)
+        container.add_item(discord.ui.TextDisplay(f"### {EMOJI_GIFT} Split or Steal — Final Decision"))
         container.add_item(
             discord.ui.TextDisplay(
                 f"Congratulations on becoming a finalist for **{self.prize}** in **{self.guild_name}**!\n\n"
-                "You must now make a secret strategic choice:\n"
-                "• **Split (Cooperate)**: Share the prize if both split.\n"
-                "• **Steal (Betray)**: Take the entire prize if the other splits, but both lose if both steal!"
+                "You must now make a secret strategic choice:"
             )
         )
+        items = [
+            "**Split (Cooperate)**: Share the prize if both split.",
+            "**Steal (Betray)**: Take the entire prize if the other splits, but both lose if both steal!",
+        ]
+        lines = []
+        for i, it in enumerate(items):
+            prefix = EMOJI_REPLY if i == len(items) - 1 else EMOJI_REPLYCONT
+            lines.append(f"{prefix} {it}")
+        container.add_item(discord.ui.TextDisplay("\n".join(lines)))
         container.add_item(discord.ui.Separator(visible=True))
 
         row = discord.ui.ActionRow()
@@ -887,7 +1007,7 @@ class SplitOrStealDMView(ModernV2LayoutView):
 
         # Record decision
         updated_data = await db.update_split_steal_decision(self.giveaway_id, self.user_id, choice)
-        
+
         confirm_view = create_v2_card_view(
             title=f"Decision Locked In • {choice.upper()}",
             description=(
@@ -895,7 +1015,7 @@ class SplitOrStealDMView(ModernV2LayoutView):
                 "Your choice is secret and securely locked. Awaiting the other finalist's decision.\n"
                 "Once both choices are recorded (or the deadline expires), the outcome will be revealed here and in the server!"
             ),
-            accent_color=COLOR_DEFAULT,
+            accent_color=self.accent_color,
         )
 
         for item in self.walk_components():
@@ -919,17 +1039,24 @@ class SplitOrStealDMView(ModernV2LayoutView):
 class SplitOrStealRerollView(ModernV2LayoutView):
     """Components V2 View placed in the channel when a Split or Steal decision deadline expires."""
 
-    def __init__(self, cog: "Giveaway", giveaway_id: int, host_id: int) -> None:
+    def __init__(
+        self,
+        cog: "Giveaway",
+        giveaway_id: int,
+        host_id: int,
+        accent_color: Optional[discord.Color] = None,
+    ) -> None:
         super().__init__(timeout=None)
         self.cog = cog
         self.giveaway_id = giveaway_id
         self.host_id = host_id
+        self.accent_color = accent_color or COLOR_DEFAULT
         self._build_layout()
 
     def _build_layout(self) -> None:
         self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-        container.add_item(discord.ui.TextDisplay("## Split or Steal — Finalists Expired"))
+        container = discord.ui.Container(accent_color=self.accent_color)
+        container.add_item(discord.ui.TextDisplay(f"### {EMOJI_GIFT} Split or Steal — Finalists Expired"))
         container.add_item(discord.ui.TextDisplay("The decision window has expired. Click below to reroll new finalists."))
         container.add_item(discord.ui.Separator(visible=True))
 
@@ -966,37 +1093,140 @@ class SplitOrStealRerollView(ModernV2LayoutView):
             await self.cog.reroll_split_steal_finalists(self.giveaway_id, interaction.guild)
 
 
-class GiveawayView(discord.ui.View):
-    """Persistent View for active giveaways with Enter, Odds, and Participants buttons."""
+class GiveawayView(ModernV2LayoutView):
+    """Persistent LayoutView for active/ended giveaways with native Components V2 Containers."""
 
-    def __init__(self, giveaway_id: int, entry_count: int = 0, is_paused: bool = False):
+    def __init__(
+        self,
+        giveaway_id: int,
+        entry_count: int = 0,
+        is_paused: bool = False,
+        is_ended: bool = False,
+        winners: Optional[List[int]] = None,
+        giveaway: Optional[dict] = None,
+    ):
         super().__init__(timeout=None)
         self.giveaway_id = giveaway_id
         self.entry_count = entry_count
         self.is_paused = is_paused
+        self.is_ended = is_ended
+        self.winners = winners
+        self.giveaway = giveaway
+        self._entering_users: set[int] = set()
 
-        self.enter_btn.custom_id = f"gaw:enter:{giveaway_id}"
-        self.odds_btn.custom_id = f"gaw:odds:{giveaway_id}"
-        self.participants_btn.custom_id = f"gaw:participants:{giveaway_id}"
-
-        if is_paused:
-            self.enter_btn.label = "Paused"
-            self.enter_btn.disabled = True
+        if giveaway and giveaway.get("color") is not None:
+            self.accent_color = discord.Color(giveaway["color"])
         else:
-            self.enter_btn.label = "Enter"
-            self.enter_btn.disabled = False
+            self.accent_color = get_random_giveaway_color(giveaway_id)
 
-        self.participants_btn.label = f"Participants ({entry_count})"
+        self._build_layout()
 
-    @discord.ui.button(label="Enter", style=discord.ButtonStyle.success, custom_id="gaw_enter_placeholder")
-    async def enter_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+    def _build_layout(self) -> None:
+        self.clear_items()
+        gaw = self.giveaway or {
+            "giveaway_id": self.giveaway_id,
+            "prize": "Giveaway",
+            "host_id": 0,
+            "winner_count": 1,
+            "status": "ended" if self.is_ended else ("paused" if self.is_paused else "active"),
+            "ends_at": None,
+            "color": self.accent_color.value,
+        }
+
+        container = build_giveaway_container(
+            gaw,
+            entry_count=self.entry_count,
+            is_ended=self.is_ended,
+            winners=self.winners,
+        )
+
+        row = discord.ui.ActionRow()
+
+        if self.is_paused:
+            enter_label = "⏸️ Paused"
+            enter_disabled = True
+            enter_style = discord.ButtonStyle.secondary
+        elif self.is_ended:
+            enter_label = "Giveaway Ended"
+            enter_disabled = True
+            enter_style = discord.ButtonStyle.secondary
+        else:
+            enter_label = "🎟️ Enter"
+            enter_disabled = False
+            enter_style = discord.ButtonStyle.success
+
+        self.enter_btn = discord.ui.Button(
+            label=enter_label,
+            style=enter_style,
+            custom_id=f"gaw:enter:{self.giveaway_id}",
+            disabled=enter_disabled,
+        )
+        self.enter_btn.callback = self.enter_callback
+        row.add_item(self.enter_btn)
+
+        self.odds_btn = discord.ui.Button(
+            label="View My Odds",
+            style=discord.ButtonStyle.secondary,
+            custom_id=f"gaw:odds:{self.giveaway_id}",
+            disabled=self.is_ended,
+        )
+        self.odds_btn.callback = self.odds_callback
+        row.add_item(self.odds_btn)
+
+        self.participants_btn = discord.ui.Button(
+            label=f"Participants ({self.entry_count})",
+            style=discord.ButtonStyle.secondary,
+            custom_id=f"gaw:participants:{self.giveaway_id}",
+            disabled=False,
+        )
+        self.participants_btn.callback = self.participants_callback
+        row.add_item(self.participants_btn)
+
+        container.add_item(row)
+        self.add_item(container)
+
+    async def enter_callback(self, interaction: discord.Interaction) -> None:
         await self.process_entry(interaction)
+
+    async def odds_callback(self, interaction: discord.Interaction) -> None:
+        await self.render_odds_panel(interaction)
+
+    async def participants_callback(self, interaction: discord.Interaction) -> None:
+        await self.render_participants_panel(interaction)
+
+    def update_buttons(
+        self,
+        new_count: int,
+        is_paused: Optional[bool] = None,
+        is_ended: Optional[bool] = None,
+        giveaway: Optional[dict] = None,
+    ) -> None:
+        self.entry_count = new_count
+        if is_paused is not None:
+            self.is_paused = is_paused
+        if is_ended is not None:
+            self.is_ended = is_ended
+        if giveaway is not None:
+            self.giveaway = giveaway
+            if giveaway.get("color") is not None:
+                self.accent_color = discord.Color(giveaway["color"])
+        self._build_layout()
 
     async def process_entry(self, interaction: discord.Interaction):
         """Validates DMs, checks entry gates, assigns tickets, and updates the giveaway."""
         if not interaction.response.is_done():
             await interaction.response.defer(ephemeral=True)
 
+        user = interaction.user
+        if user.id in self._entering_users:
+            return
+        self._entering_users.add(user.id)
+        try:
+            await self._process_entry_impl(interaction)
+        finally:
+            self._entering_users.discard(user.id)
+
+    async def _process_entry_impl(self, interaction: discord.Interaction):
         bot = interaction.client
         db: DatabaseManager = getattr(bot, "db_manager", None)
         if not db:
@@ -1031,6 +1261,7 @@ class GiveawayView(discord.ui.View):
                 ticket_count=existing_entry["ticket_count"],
                 parent_view=self,
                 main_message=interaction.message,
+                accent_color=self.accent_color,
             )
             await interaction.followup.send(view=view, ephemeral=True)
             return
@@ -1043,21 +1274,21 @@ class GiveawayView(discord.ui.View):
         if blocked_role_id:
             user_role_ids = [r.id for r in getattr(user, "roles", [])]
             if blocked_role_id in user_role_ids:
-                fails.append(f"• **Restricted Role:** Members with <@&{blocked_role_id}> cannot enter this giveaway.")
+                fails.append(f"**Restricted Role:** Members with <@&{blocked_role_id}> cannot enter this giveaway.")
 
         # Required Role Gate
         req_role_id = giveaway.get("required_role_id")
         if req_role_id:
             user_role_ids = [r.id for r in getattr(user, "roles", [])]
             if req_role_id not in user_role_ids:
-                fails.append(f"• **Role Required:** You must have the <@&{req_role_id}> role.")
+                fails.append(f"**Role Required:** You must have the <@&{req_role_id}> role.")
 
         # Minimum Activity Points Gate
         min_points = giveaway.get("min_points", 0)
         if min_points > 0:
             user_points = activity_cache.get_user_total_points(guild.id, user.id, days=30)
             if user_points < min_points:
-                fails.append(f"• **Activity Points:** You have `{user_points:.1f} pts`, but `{min_points} pts` (last 30 days) is required.")
+                fails.append(f"**Activity Points:** You have `{user_points:.1f} pts`, but `{min_points} pts` (last 30 days) is required.")
 
         # Minimum Account Age Gate
         min_acc_age = giveaway.get("min_account_age", 0)
@@ -1065,7 +1296,7 @@ class GiveawayView(discord.ui.View):
             now = datetime.now(timezone.utc)
             acc_age_days = (now - user.created_at).days
             if acc_age_days < min_acc_age:
-                fails.append(f"• **Account Age:** Your Discord account is `{acc_age_days} days` old, but must be at least `{min_acc_age} days` old.")
+                fails.append(f"**Account Age:** Your Discord account is `{acc_age_days} days` old, but must be at least `{min_acc_age} days` old.")
 
         # Minimum Server Join Age Gate
         min_srv_age = giveaway.get("min_server_age", 0)
@@ -1073,10 +1304,18 @@ class GiveawayView(discord.ui.View):
             now = datetime.now(timezone.utc)
             srv_age_days = (now - user.joined_at).days
             if srv_age_days < min_srv_age:
-                fails.append(f"• **Server Membership:** You joined `{srv_age_days} days` ago, but must be in the server for at least `{min_srv_age} days`.")
+                fails.append(f"**Server Membership:** You joined `{srv_age_days} days` ago, but must be in the server for at least `{min_srv_age} days`.")
 
         if fails:
-            denied_view = create_v2_card_view("Entry Denied", "You do not meet the required conditions for this giveaway:\n\n" + "\n".join(fails))
+            fail_lines = []
+            for i, it in enumerate(fails):
+                prefix = EMOJI_REPLY if i == len(fails) - 1 else EMOJI_REPLYCONT
+                fail_lines.append(f"{prefix} {it}")
+            denied_view = create_v2_card_view(
+                "Entry Denied",
+                "You do not meet the required conditions for this giveaway:\n\n" + "\n".join(fail_lines),
+                accent_color=self.accent_color,
+            )
             await interaction.followup.send(view=denied_view, ephemeral=True)
             return
 
@@ -1128,6 +1367,7 @@ class GiveawayView(discord.ui.View):
             total_tickets=projected_total_tickets,
             total_entrants=projected_entrants,
             ends_str=ends_str,
+            accent_color=self.accent_color,
         )
 
         try:
@@ -1143,6 +1383,7 @@ class GiveawayView(discord.ui.View):
                     "2. On Mobile: Tap the server name at the top ➔ **Privacy Settings** ➔ Turn ON **Direct Messages**\n"
                     "3. Once enabled, click **Enter** again!"
                 ),
+                accent_color=self.accent_color,
             )
             await interaction.followup.send(view=dm_blocked_view, ephemeral=True)
             return
@@ -1150,12 +1391,11 @@ class GiveawayView(discord.ui.View):
         # 5. DM Succeeded -> Add Entry to Database
         await db.add_giveaway_entry(self.giveaway_id, user.id, ticket_count=tickets)
         new_count = await db.get_giveaway_entry_count(self.giveaway_id)
-        self.update_buttons(new_count)
+        self.update_buttons(new_count, giveaway=dict(giveaway))
 
-        # Update Message Embed
-        embed = build_giveaway_embed(dict(giveaway), new_count)
+        # Update Message View
         try:
-            await interaction.message.edit(embed=embed, view=self)
+            await interaction.message.edit(embed=None, view=self)
         except Exception:
             pass
 
@@ -1172,6 +1412,7 @@ class GiveawayView(discord.ui.View):
             new_count=new_count,
             parent_view=self,
             main_message=interaction.message,
+            accent_color=self.accent_color,
         )
         await interaction.followup.send(view=result_view, ephemeral=True)
 
@@ -1181,10 +1422,6 @@ class GiveawayView(discord.ui.View):
             cog = bot.get_cog("giveaway")
             if cog:
                 bot.loop.create_task(cog.conclude_giveaway(self.giveaway_id))
-
-    @discord.ui.button(label="View My Odds", style=discord.ButtonStyle.secondary, custom_id="gaw_odds_placeholder")
-    async def odds_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.render_odds_panel(interaction)
 
     async def render_odds_panel(self, interaction: discord.Interaction):
         """Builds and renders the full Odds Passport modal / ephemeral message with Re-enter & Leave buttons."""
@@ -1232,28 +1469,38 @@ class GiveawayView(discord.ui.View):
                     if str_r_id in ticket_mults_raw:
                         matched_roles.append((r.name, int(ticket_mults_raw[str_r_id])))
 
-            mult_breakdown_str = "• Base Ticket: `1 ticket`\n"
+            mult_items = ["Base: `1 ticket`"]
             if matched_roles:
-                mult_breakdown_str += "\n".join(f"• Role **{r_name}**: `{val}x multiplier`" for r_name, val in matched_roles)
+                mult_items.extend(f"Role **{r_name}**: `{val}x multiplier`" for r_name, val in matched_roles)
             else:
-                mult_breakdown_str += "• No active role multipliers matched."
+                mult_items.append("No active role multipliers matched.")
 
-            body_text = (
-                f"• **Your Tickets:** **{user_tickets}** ticket(s)\n"
-                f"• **Pool Total:** **{total_tickets}** tickets ({len(entries_records)} entrants)\n"
-                f"• **Estimated Win Chance:** **{pct}%** (approx. 1 in {ratio if ratio > 0 else 'N/A'})\n"
-                f"• **Multiplier Breakdown:**\n{mult_breakdown_str}\n\n"
-                "• **Eligibility Status:** All requirements satisfied, DMs verified open."
-            )
+            mult_lines = []
+            for i, it in enumerate(mult_items):
+                prefix = EMOJI_REPLY if i == len(mult_items) - 1 else EMOJI_REPLYCONT
+                mult_lines.append(f"{prefix} {it}")
+
+            body_items = [
+                f"**Your Tickets:** **{user_tickets}** ticket(s)",
+                f"**Pool Total:** **{total_tickets}** tickets ({len(entries_records)} entrants)",
+                f"**Estimated Win Chance:** **{pct}%** (approx. 1 in {ratio if ratio > 0 else 'N/A'})",
+                f"**Multiplier Breakdown:**\n" + "\n".join(mult_lines),
+            ]
+            body_lines = []
+            for i, it in enumerate(body_items):
+                prefix = EMOJI_REPLY if i == len(body_items) - 1 else EMOJI_REPLYCONT
+                body_lines.append(f"{prefix} {it}")
+
             view = GiveawayOddsView(
                 giveaway_id=self.giveaway_id,
                 user_id=user.id,
                 title_text=f"My Giveaway Passport • {prize}",
                 desc_text="Here is your detailed standing in this giveaway:",
-                body_text=body_text,
+                body_text="\n".join(body_lines),
                 parent_view=self,
                 main_message=interaction.message,
                 is_entered=True,
+                accent_color=self.accent_color,
             )
             await interaction.followup.send(view=view, ephemeral=True)
         else:
@@ -1266,30 +1513,30 @@ class GiveawayView(discord.ui.View):
             if blocked_role_id:
                 user_role_ids = [r.id for r in getattr(user, "roles", [])]
                 if blocked_role_id in user_role_ids:
-                    checks.append(f"❌ **Restricted Role:** You hold <@&{blocked_role_id}>.")
+                    checks.append(f"**Restricted Role:** You hold <@&{blocked_role_id}>.")
                     eligible = False
                 else:
-                    checks.append("✅ **Restricted Role:** Not restricted.")
+                    checks.append("**Restricted Role:** Not restricted.")
 
             # Required role
             req_role_id = giveaway.get("required_role_id")
             if req_role_id:
                 user_role_ids = [r.id for r in getattr(user, "roles", [])]
                 if req_role_id not in user_role_ids:
-                    checks.append(f"❌ **Required Role:** Missing <@&{req_role_id}>.")
+                    checks.append(f"**Required Role:** Missing <@&{req_role_id}>.")
                     eligible = False
                 else:
-                    checks.append(f"✅ **Required Role:** Held <@&{req_role_id}>.")
+                    checks.append(f"**Required Role:** Held <@&{req_role_id}>.")
 
             # Points
             min_points = giveaway.get("min_points", 0)
             if min_points > 0:
                 user_points = activity_cache.get_user_total_points(guild.id, user.id, days=30)
                 if user_points < min_points:
-                    checks.append(f"❌ **Activity Points:** `{user_points:.1f}/{min_points} pts`.")
+                    checks.append(f"**Activity Points:** `{user_points:.1f}/{min_points} pts`.")
                     eligible = False
                 else:
-                    checks.append(f"✅ **Activity Points:** `{user_points:.1f}/{min_points} pts`.")
+                    checks.append(f"**Activity Points:** `{user_points:.1f}/{min_points} pts`.")
 
             # Account age
             min_acc_age = giveaway.get("min_account_age", 0)
@@ -1297,10 +1544,10 @@ class GiveawayView(discord.ui.View):
                 now = datetime.now(timezone.utc)
                 acc_days = (now - user.created_at).days
                 if acc_days < min_acc_age:
-                    checks.append(f"❌ **Account Age:** `{acc_days}/{min_acc_age} days`.")
+                    checks.append(f"**Account Age:** `{acc_days}/{min_acc_age} days`.")
                     eligible = False
                 else:
-                    checks.append(f"✅ **Account Age:** `{acc_days}/{min_acc_age} days`.")
+                    checks.append(f"**Account Age:** `{acc_days}/{min_acc_age} days`.")
 
             # Server age
             min_srv_age = giveaway.get("min_server_age", 0)
@@ -1308,10 +1555,10 @@ class GiveawayView(discord.ui.View):
                 now = datetime.now(timezone.utc)
                 srv_days = (now - user.joined_at).days
                 if srv_days < min_srv_age:
-                    checks.append(f"❌ **Server Membership:** `{srv_days}/{min_srv_age} days`.")
+                    checks.append(f"**Server Membership:** `{srv_days}/{min_srv_age} days`.")
                     eligible = False
                 else:
-                    checks.append(f"✅ **Server Membership:** `{srv_days}/{min_srv_age} days`.")
+                    checks.append(f"**Server Membership:** `{srv_days}/{min_srv_age} days`.")
 
             potential_tickets = 1
             if ticket_mults_raw and hasattr(user, "roles"):
@@ -1322,30 +1569,38 @@ class GiveawayView(discord.ui.View):
             projected_pool = total_tickets + potential_tickets
             pct, ratio = calculate_win_probability(potential_tickets, projected_pool, winner_count)
 
-            status_msg = "✅ **You meet all requirements! Click '🎟️ Enter Giveaway' below to join!**" if eligible else "❌ **You do not currently meet the requirements to enter.**"
-            body_text = (
-                f"**Eligibility Checklist:**\n"
-                f"{'\n'.join(checks) if checks else '✅ Open to all server members!'}\n\n"
-                f"**Projected Standing Upon Entry:**\n"
-                f"• Potential Tickets: **{potential_tickets} ticket(s)**\n"
-                f"• Projected Odds: **~{pct}%** (approx. 1 in {ratio if ratio > 0 else 'N/A'})\n\n"
-                f"**Status:** {status_msg}"
-            )
+            status_msg = "**You meet all requirements! Click '🎟️ Enter Giveaway' below to join!**" if eligible else "**You do not currently meet the requirements to enter.**"
+
+            check_lines = []
+            if checks:
+                for i, it in enumerate(checks):
+                    prefix = EMOJI_REPLY if i == len(checks) - 1 else EMOJI_REPLYCONT
+                    check_lines.append(f"{prefix} {it}")
+            else:
+                check_lines.append(f"{EMOJI_REPLY} Open to all server members!")
+
+            body_items = [
+                f"**Eligibility Checklist:**\n" + "\n".join(check_lines),
+                f"**Projected Standing Upon Entry:**\n{EMOJI_REPLYCONT} Potential Tickets: **{potential_tickets} ticket(s)**\n{EMOJI_REPLY} Projected Odds: **~{pct}%** (approx. 1 in {ratio if ratio > 0 else 'N/A'})",
+                f"**Status:** {status_msg}",
+            ]
+
             view = GiveawayOddsView(
                 giveaway_id=self.giveaway_id,
                 user_id=user.id,
                 title_text=f"Odds & Eligibility • {prize}",
                 desc_text="You have not entered this giveaway yet. Here is your eligibility status:",
-                body_text=body_text,
+                body_text="\n\n".join(body_items),
                 parent_view=self,
                 main_message=interaction.message,
                 is_entered=False,
+                accent_color=self.accent_color,
             )
             await interaction.followup.send(view=view, ephemeral=True)
 
-    @discord.ui.button(label="Participants", style=discord.ButtonStyle.secondary, custom_id="gaw_participants_placeholder")
-    async def participants_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=True)
+    async def render_participants_panel(self, interaction: discord.Interaction):
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True)
         bot = interaction.client
         db: DatabaseManager = getattr(bot, "db_manager", None)
         if not db:
@@ -1355,22 +1610,8 @@ class GiveawayView(discord.ui.View):
         entries_records = await db.get_giveaway_entries(self.giveaway_id)
         entries = [dict(r) for r in entries_records]
 
-        paginator = ParticipantsPaginator(entries, interaction.user.id)
+        paginator = ParticipantsPaginator(entries, interaction.user.id, accent_color=self.accent_color)
         await interaction.followup.send(view=paginator, ephemeral=True)
-
-    def update_buttons(self, new_count: int, is_paused: Optional[bool] = None):
-        self.entry_count = new_count
-        if is_paused is not None:
-            self.is_paused = is_paused
-
-        if self.is_paused:
-            self.enter_btn.label = "⏸️ Paused"
-            self.enter_btn.disabled = True
-        else:
-            self.enter_btn.label = "🎟️ Enter"
-            self.enter_btn.disabled = False
-
-        self.participants_btn.label = f"Participants ({new_count})"
 
 
 # ==========================================
@@ -1440,6 +1681,16 @@ class GiveawayRequirementsModal(discord.ui.Modal, title="Set Entry Requirements"
         self.setup_view._build_layout()
         await interaction.response.edit_message(content=None, embed=None, view=self.setup_view)
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        logger.error(f"Error in GiveawayRequirementsModal: {error}", exc_info=error)
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("An error occurred while saving giveaway requirements. Please try again.", ephemeral=True)
+            else:
+                await interaction.followup.send("An error occurred while saving giveaway requirements. Please try again.", ephemeral=True)
+        except Exception:
+            pass
+
 
 class GiveawayCapModal(discord.ui.Modal, title="Set Participant Cap"):
     max_participants = discord.ui.TextInput(
@@ -1465,6 +1716,16 @@ class GiveawayCapModal(discord.ui.Modal, title="Set Participant Cap"):
         self.setup_view._build_layout()
         await interaction.response.edit_message(content=None, embed=None, view=self.setup_view)
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        logger.error(f"Error in GiveawayCapModal: {error}", exc_info=error)
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("An error occurred while setting participant cap. Please try again.", ephemeral=True)
+            else:
+                await interaction.followup.send("An error occurred while setting participant cap. Please try again.", ephemeral=True)
+        except Exception:
+            pass
+
 
 class GiveawayDecisionDeadlineModal(discord.ui.Modal, title="Set Split & Steal Decision Time"):
     deadline_duration = discord.ui.TextInput(
@@ -1489,20 +1750,30 @@ class GiveawayDecisionDeadlineModal(discord.ui.Modal, title="Set Split & Steal D
         self.setup_view._build_layout()
         await interaction.response.edit_message(content=None, embed=None, view=self.setup_view)
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        logger.error(f"Error in GiveawayDecisionDeadlineModal: {error}", exc_info=error)
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("An error occurred while setting decision deadline. Please try again.", ephemeral=True)
+            else:
+                await interaction.followup.send("An error occurred while setting decision deadline. Please try again.", ephemeral=True)
+        except Exception:
+            pass
+
 
 class GiveawayRoleSelectView(ModernV2LayoutView):
     """Components V2 sub-view for selecting required role, blocked role, or ping role."""
 
     def __init__(self, setup_view: "GiveawaySetupView", mode: str) -> None:
-        super().__init__(timeout=60.0)
+        super().__init__(timeout=600.0)
         self.setup_view = setup_view
         self.mode = mode
         self._build_layout()
 
     def _build_layout(self) -> None:
         self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-        container.add_item(discord.ui.TextDisplay(f"## Select {self.mode.capitalize()} Role"))
+        container = discord.ui.Container(accent_color=self.setup_view.color)
+        container.add_item(discord.ui.TextDisplay(f"### {EMOJI_GIFT} Select {self.mode.capitalize()} Role"))
         container.add_item(discord.ui.TextDisplay("Choose a role from the dropdown below or clear your current selection."))
         container.add_item(discord.ui.Separator(visible=True))
 
@@ -1572,14 +1843,14 @@ class GiveawayMultiplierRoleSelectView(ModernV2LayoutView):
     """Components V2 sub-view for assigning ticket multipliers to roles."""
 
     def __init__(self, setup_view: "GiveawaySetupView") -> None:
-        super().__init__(timeout=60.0)
+        super().__init__(timeout=600.0)
         self.setup_view = setup_view
         self._build_layout()
 
     def _build_layout(self) -> None:
         self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-        container.add_item(discord.ui.TextDisplay("## Role Multipliers Configuration"))
+        container = discord.ui.Container(accent_color=self.setup_view.color)
+        container.add_item(discord.ui.TextDisplay(f"### {EMOJI_GIFT} Role Multipliers Configuration"))
         container.add_item(discord.ui.TextDisplay("Select a role below to configure its ticket multiplier weighting (2x - 10x)."))
         container.add_item(discord.ui.Separator(visible=True))
 
@@ -1641,6 +1912,16 @@ class GiveawayMultiplierRoleSelectView(ModernV2LayoutView):
                 self.outer_setup._build_layout()
                 await modal_interaction.response.edit_message(view=self.outer_setup)
 
+            async def on_error(self, modal_interaction: discord.Interaction, error: Exception) -> None:
+                logger.error(f"Error in MultiplierInputModal: {error}", exc_info=error)
+                try:
+                    if not modal_interaction.response.is_done():
+                        await modal_interaction.response.send_message("An error occurred while saving multiplier.", ephemeral=True)
+                    else:
+                        await modal_interaction.followup.send("An error occurred while saving multiplier.", ephemeral=True)
+                except Exception:
+                    pass
+
         await interaction.response.send_modal(MultiplierInputModal(self.setup_view, selected_role_id))
 
     async def clear_mults(self, interaction: discord.Interaction) -> None:
@@ -1677,6 +1958,9 @@ class GiveawaySetupView(ModernV2LayoutView):
         self.claim_info = claim_info
         self.ping_role: Optional[discord.Role] = ping_role
 
+        # Flashy accent color
+        self.color: discord.Color = get_random_giveaway_color()
+
         # Optional filters & format
         self.giveaway_type: str = "standard"  # "standard" or "split_or_steal"
         self.decision_deadline_delta: timedelta = timedelta(hours=24)
@@ -1702,10 +1986,10 @@ class GiveawaySetupView(ModernV2LayoutView):
 
     def _build_layout(self) -> None:
         self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
+        container = discord.ui.Container(accent_color=self.color)
 
         # Title & Subtitle
-        container.add_item(discord.ui.TextDisplay("### 🎁 Giveaway Setup Dashboard\n*Fine-tune optional entry filters, format, roles, and multipliers, or click **Launch Giveaway** when ready.*"))
+        container.add_item(discord.ui.TextDisplay(f"### {EMOJI_GIFT} Giveaway Setup Dashboard\n*Fine-tune optional entry filters, format, roles, and multipliers, or click **Launch Giveaway** when ready.*"))
         container.add_item(discord.ui.Separator(visible=True))
 
         dur_str = format_duration(self.duration_delta)
@@ -1714,40 +1998,49 @@ class GiveawaySetupView(ModernV2LayoutView):
 
         # Main Info
         info_items = [
-            f"• **Prize:** {self.prize}",
-            f"• **Format:** {format_display}",
-            f"• **Duration:** `{dur_str}` *(Timer begins immediately upon launch)*",
-            f"• **Target Channel:** {self.channel.mention}",
-            f"• **Notification Ping:** {ping_display}",
+            f"**Prize:** {self.prize}",
+            f"**Format:** {format_display}",
+            f"**Duration:** `{dur_str}` *(Timer begins immediately upon launch)*",
+            f"**Target Channel:** {self.channel.mention}",
+            f"**Notification Ping:** {ping_display}",
         ]
         if self.giveaway_type == "split_or_steal":
             deadline_str = format_duration(self.decision_deadline_delta)
-            info_items.append(f"• **Split & Steal Decision Window:** `{deadline_str}`")
+            info_items.append(f"**Split & Steal Decision Window:** `{deadline_str}`")
 
-        container.add_item(discord.ui.TextDisplay("**Prize & Configuration**\n" + "\n".join(info_items)))
+        info_lines = ["**Prize & Configuration**"]
+        for i, it in enumerate(info_items):
+            prefix = EMOJI_REPLY if i == len(info_items) - 1 else EMOJI_REPLYCONT
+            info_lines.append(f"{prefix} {it}")
+
+        container.add_item(discord.ui.TextDisplay("\n".join(info_lines)))
 
         # Filters
         req_items = []
         if self.required_role:
-            req_items.append(f"• **Required Role:** {self.required_role.mention}")
+            req_items.append(f"**Required Role:** {self.required_role.mention}")
         if self.blocked_role:
-            req_items.append(f"• **Blocked Role:** {self.blocked_role.mention}")
+            req_items.append(f"**Blocked Role:** {self.blocked_role.mention}")
         if self.min_points > 0:
-            req_items.append(f"• **Minimum Activity Points:** `{self.min_points} pts`")
+            req_items.append(f"**Activity Points:** `{self.min_points} pts`")
         if self.min_account_age > 0:
-            req_items.append(f"• **Minimum Account Age:** `{self.min_account_age} days`")
+            req_items.append(f"**Account Age:** `{self.min_account_age}+ days`")
         if self.min_server_age > 0:
-            req_items.append(f"• **Minimum Server Membership:** `{self.min_server_age} days`")
+            req_items.append(f"**Server Membership:** `{self.min_server_age}+ days`")
         if self.max_participants:
-            req_items.append(f"• **Participant Cap:** `{self.max_participants} entrants`")
+            req_items.append(f"**Participant Cap:** `{self.max_participants} entrants`")
         if self.ticket_multipliers:
             mult_strs = [f"<@&{r_id}> ({m}x)" for r_id, m in self.ticket_multipliers.items()]
-            req_items.append(f"• **Multipliers:** {', '.join(mult_strs)}")
+            req_items.append(f"**Multipliers:** {', '.join(mult_strs)}")
 
         if req_items:
-            container.add_item(discord.ui.TextDisplay("**Filters & Eligibility**\n" + "\n".join(req_items)))
+            req_lines = ["**Filters & Eligibility**"]
+            for i, it in enumerate(req_items):
+                prefix = EMOJI_REPLY if i == len(req_items) - 1 else EMOJI_REPLYCONT
+                req_lines.append(f"{prefix} {it}")
+            container.add_item(discord.ui.TextDisplay("\n".join(req_lines)))
         else:
-            container.add_item(discord.ui.TextDisplay("**Filters & Eligibility**\n• None (Open to everyone with DMs enabled)"))
+            container.add_item(discord.ui.TextDisplay(f"**Filters & Eligibility**\n{EMOJI_REPLY} None (Open to everyone)"))
 
         if self.custom_rules:
             rule_lines = [f"{i+1}. {r}" for i, r in enumerate(self.custom_rules)]
@@ -1874,18 +2167,18 @@ class GiveawaySetupView(ModernV2LayoutView):
             claim_info=self.claim_info,
             giveaway_type=self.giveaway_type,
             decision_deadline=None,
+            decision_duration_seconds=int(self.decision_deadline_delta.total_seconds()) if self.giveaway_type == "split_or_steal" else 86400,
+            color=self.color.value,
         )
 
         giveaway_dict = dict(await db.get_giveaway(gaw_id))
-
-        embed = build_giveaway_embed(giveaway_dict, entry_count=0)
-        view = GiveawayView(gaw_id, entry_count=0)
+        view = GiveawayView(gaw_id, entry_count=0, giveaway=giveaway_dict)
 
         content = self.ping_role.mention if self.ping_role else None
         try:
             msg = await self.channel.send(
                 content=content,
-                embed=embed,
+                embed=None,
                 view=view,
                 allowed_mentions=discord.AllowedMentions(roles=True, everyone=True, users=True),
             )
@@ -1908,13 +2201,13 @@ class GiveawaySetupView(ModernV2LayoutView):
 
         launch_view = create_v2_card_view(
             title="Giveaway Launched",
-            description=f"Your giveaway for **{self.prize}** is now live in {self.channel.mention}!\n\n• **Giveaway ID:** `{gaw_id}`\n• [Jump to Giveaway]({msg.jump_url})",
-            accent_color=COLOR_DEFAULT,
+            description=f"Your giveaway for **{self.prize}** is now live in {self.channel.mention}!\n\n{EMOJI_REPLYCONT} **Giveaway ID:** `{gaw_id}`\n{EMOJI_REPLY} [Jump to Giveaway]({msg.jump_url})",
+            accent_color=self.color,
         )
         await interaction.edit_original_response(view=launch_view)
 
     async def cancel_btn(self, interaction: discord.Interaction) -> None:
-        cancelled_view = create_v2_card_view("Giveaway Setup Cancelled", "The giveaway setup session was cancelled.")
+        cancelled_view = create_v2_card_view("Giveaway Setup Cancelled", "The giveaway setup session was cancelled.", accent_color=self.color)
         await interaction.response.edit_message(view=cancelled_view)
 
 
@@ -1983,6 +2276,16 @@ class GiveawayInitialModal(discord.ui.Modal, title="Create a Giveaway"):
             ephemeral=False,
         )
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        logger.error(f"Error in GiveawayInitialModal: {error}", exc_info=error)
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("An error occurred while launching the giveaway setup wizard. Please try again.", ephemeral=True)
+            else:
+                await interaction.followup.send("An error occurred while launching the giveaway setup wizard. Please try again.", ephemeral=True)
+        except Exception:
+            pass
+
 
 class GiveawayInfoActionView(ModernV2LayoutView):
     """Components V2 Host action view in /giveaway info dashboard."""
@@ -2001,8 +2304,9 @@ class GiveawayInfoActionView(ModernV2LayoutView):
         avg_tickets: float,
         mult_lines: List[str],
         top_lines: List[str],
+        accent_color: Optional[discord.Color] = None,
     ) -> None:
-        super().__init__(timeout=120.0)
+        super().__init__(timeout=600.0)
         self.cog = cog
         self.giveaway_id = giveaway_id
         self.status = status
@@ -2015,33 +2319,43 @@ class GiveawayInfoActionView(ModernV2LayoutView):
         self.avg_tickets = avg_tickets
         self.mult_lines = mult_lines
         self.top_lines = top_lines
+        self.accent_color = accent_color or COLOR_DEFAULT
         self._build_layout()
 
     def _build_layout(self) -> None:
         self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-        container.add_item(discord.ui.TextDisplay(f"## Giveaway Analytics Dashboard • ID `{self.giveaway_id}`"))
-        container.add_item(
-            discord.ui.TextDisplay(
-                f"• **Prize:** {self.prize}\n"
-                f"• **Status:** `{self.status.capitalize()}`\n"
-                f"• **Host:** <@{self.host_id}>\n"
-                f"• **Channel:** <#{self.channel_id}>\n"
-                f"• **Ends/Ended:** <t:{self.ends_ts}:F> (<t:{self.ends_ts}:R>)"
-            )
-        )
+        container = discord.ui.Container(accent_color=self.accent_color)
+        container.add_item(discord.ui.TextDisplay(f"### {EMOJI_GIFT} Giveaway Analytics • ID `{self.giveaway_id}`"))
+
+        main_items = [
+            f"**Prize:** {self.prize}",
+            f"**Status:** `{self.status.capitalize()}`",
+            f"**Host:** <@{self.host_id}>",
+            f"**Channel:** <#{self.channel_id}>",
+            f"**Ends/Ended:** <t:{self.ends_ts}:F> (<t:{self.ends_ts}:R>)",
+        ]
+        lines = []
+        for i, it in enumerate(main_items):
+            prefix = EMOJI_REPLY if i == len(main_items) - 1 else EMOJI_REPLYCONT
+            lines.append(f"{prefix} {it}")
+        container.add_item(discord.ui.TextDisplay("\n".join(lines)))
         container.add_item(discord.ui.Separator(visible=True))
 
-        container.add_item(
-            discord.ui.TextDisplay(
-                f"**Participation & Ticket Pool**\n"
-                f"• **Total Entrants:** `{self.total_entrants}`\n"
-                f"• **Total Pool Tickets:** `{self.total_tickets}`\n"
-                f"• **Avg Tickets / User:** `{self.avg_tickets:.2f}`\n\n"
-                f"**Ticket Multipliers:**\n"
-                + ("\n".join(self.mult_lines) if self.mult_lines else "• No entries yet")
-            )
-        )
+        pool_items = [
+            f"**Total Entrants:** `{self.total_entrants}`",
+            f"**Total Pool Tickets:** `{self.total_tickets}`",
+            f"**Avg Tickets / User:** `{self.avg_tickets:.2f}`",
+        ]
+        p_lines = ["**Participation & Ticket Pool**"]
+        for i, it in enumerate(pool_items):
+            prefix = EMOJI_REPLY if i == len(pool_items) - 1 else EMOJI_REPLYCONT
+            p_lines.append(f"{prefix} {it}")
+
+        if self.mult_lines:
+            p_lines.append("\n**Ticket Multipliers:**")
+            p_lines.extend(self.mult_lines)
+
+        container.add_item(discord.ui.TextDisplay("\n".join(p_lines)))
 
         if self.top_lines:
             container.add_item(discord.ui.Separator(visible=True))
@@ -2111,11 +2425,14 @@ class GiveawayInfoActionView(ModernV2LayoutView):
 # Main Cog Implementation
 # ==========================================
 
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
+@app_commands.allowed_installs(guilds=True, users=False)
 class Giveaway(commands.GroupCog, name="giveaway", description="Giveaway management commands"):
     """Professional, feature-rich Giveaway system for Dexel with Game Theory Split or Steal."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self._concluding_giveaways: set[int] = set()
         self.giveaway_check_loop.start()
 
     def cog_unload(self):
@@ -2133,28 +2450,35 @@ class Giveaway(commands.GroupCog, name="giveaway", description="Giveaway managem
             g_id = gaw["giveaway_id"]
             cnt = await db.get_giveaway_entry_count(g_id)
             is_paused = gaw.get("status") == "paused"
-            view = GiveawayView(g_id, cnt, is_paused=is_paused)
+            view = GiveawayView(g_id, cnt, is_paused=is_paused, giveaway=dict(gaw))
             self.bot.add_view(view, message_id=gaw["message_id"])
 
         logger.info(f"Registered persistent views for {len(active_gaws)} active/paused giveaways.")
 
     @commands.Cog.listener()
     async def on_interaction(self, interaction: discord.Interaction):
-        """Global interaction fallback for persistent DM interactions (like DM Leave Giveaway)."""
+        """Global interaction fallback for persistent giveaway interactions."""
         if not interaction.data or "custom_id" not in interaction.data:
             return
         custom_id = str(interaction.data.get("custom_id", ""))
 
+        if not custom_id.startswith("gaw:"):
+            return
+
+        db: DatabaseManager = getattr(self.bot, "db_manager", None)
+        if not db:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("Database unavailable.", ephemeral=True)
+            return
+
+        # 1. DM Leave Giveaway
         if custom_id.startswith("gaw:dm_leave:"):
+            if interaction.response.is_done():
+                return
             parts = custom_id.split(":")
             if len(parts) >= 4:
                 g_id = int(parts[2])
                 u_id = int(parts[3])
-
-                db: DatabaseManager = getattr(self.bot, "db_manager", None)
-                if not db:
-                    await interaction.response.send_message("Database unavailable.", ephemeral=True)
-                    return
 
                 removed = await db.remove_giveaway_entry(g_id, u_id)
                 if removed:
@@ -2171,13 +2495,83 @@ class Giveaway(commands.GroupCog, name="giveaway", description="Giveaway managem
                             try:
                                 msg = await channel.fetch_message(giveaway["message_id"])
                                 new_count = await db.get_giveaway_entry_count(g_id)
-                                main_embed = build_giveaway_embed(dict(giveaway), new_count)
-                                view = GiveawayView(g_id, new_count, is_paused=(giveaway.get("status") == "paused"))
-                                await msg.edit(embed=main_embed, view=view)
+                                view = GiveawayView(g_id, new_count, is_paused=(giveaway.get("status") == "paused"), giveaway=dict(giveaway))
+                                await msg.edit(embed=None, view=view)
                             except Exception:
                                 pass
                 else:
                     await interaction.response.send_message("You are no longer in this giveaway.", ephemeral=True)
+
+        # 2. Split or Steal DM Decision Buttons
+        elif custom_id.startswith("gaw:ss_split:") or custom_id.startswith("gaw:ss_steal:"):
+            if interaction.response.is_done():
+                return
+            parts = custom_id.split(":")
+            if len(parts) >= 4:
+                choice = "split" if "ss_split" in parts[1] else "steal"
+                g_id = int(parts[2])
+                u_id = int(parts[3])
+
+                gaw = await db.get_giveaway(g_id)
+                if not gaw or gaw["status"] != "decision_pending":
+                    await interaction.response.send_message("This Split or Steal decision round has already ended.", ephemeral=True)
+                    return
+
+                await interaction.response.defer()
+                updated_data = await db.update_split_steal_decision(g_id, u_id, choice)
+                color = discord.Color(gaw.get("color")) if gaw.get("color") else get_random_giveaway_color(g_id)
+                confirm_view = create_v2_card_view(
+                    title=f"Decision Locked In • {choice.upper()}",
+                    description=(
+                        f"You have chosen **{choice.upper()}**!\n\n"
+                        f"{EMOJI_REPLYCONT} Your choice is secret and securely locked. Awaiting the other finalist's decision.\n"
+                        f"{EMOJI_REPLY} Once both choices are recorded (or the deadline expires), the outcome will be revealed in the server!"
+                    ),
+                    accent_color=color,
+                )
+                try:
+                    await interaction.edit_original_response(view=confirm_view)
+                except Exception:
+                    pass
+
+                finalists = gaw.get("winners") or []
+                if isinstance(finalists, str):
+                    try:
+                        finalists = json.loads(finalists)
+                    except Exception:
+                        finalists = []
+
+                if len(finalists) == 2 and all(str(f_id) in (updated_data or {}) for f_id in finalists):
+                    await self.resolve_split_steal(g_id)
+
+        # 3. Split or Steal Reroll Button
+        elif custom_id.startswith("gaw:ss_reroll:"):
+            if interaction.response.is_done():
+                return
+            parts = custom_id.split(":")
+            if len(parts) >= 3:
+                g_id = int(parts[2])
+                gaw = await db.get_giveaway(g_id)
+                if not gaw:
+                    await interaction.response.send_message("Giveaway not found.", ephemeral=True)
+                    return
+
+                is_host = interaction.user.id == gaw["host_id"]
+                perms = interaction.user.guild_permissions if hasattr(interaction.user, "guild_permissions") else None
+                has_admin = perms and (perms.manage_events or perms.administrator)
+                if not (is_host or has_admin):
+                    await interaction.response.send_message(
+                        "Only the giveaway host or server administrators can reroll finalists.", ephemeral=True
+                    )
+                    return
+
+                await interaction.response.defer()
+                try:
+                    await interaction.edit_original_response(view=None)
+                except Exception:
+                    pass
+                if interaction.guild:
+                    await self.reroll_split_steal_finalists(g_id, interaction.guild)
 
     @tasks.loop(seconds=hyperparams.GIVEAWAY_LOOP_SECONDS)
     async def giveaway_check_loop(self):
@@ -2192,32 +2586,38 @@ class Giveaway(commands.GroupCog, name="giveaway", description="Giveaway managem
             # 1. Check active giveaways for timer expiration or cap reach
             active_gaws = await db.get_active_giveaways(include_paused=False)
             for gaw in active_gaws:
-                ends_at = gaw["ends_at"]
-                g_id = gaw["giveaway_id"]
+                try:
+                    ends_at = gaw["ends_at"]
+                    g_id = gaw["giveaway_id"]
 
-                if ends_at.tzinfo is None:
-                    ends_at = ends_at.replace(tzinfo=timezone.utc)
+                    if ends_at.tzinfo is None:
+                        ends_at = ends_at.replace(tzinfo=timezone.utc)
 
-                if ends_at <= now:
-                    await self.conclude_giveaway(g_id)
-                else:
-                    max_parts = gaw.get("max_participants")
-                    if max_parts:
-                        cnt = await db.get_giveaway_entry_count(g_id)
-                        if cnt >= max_parts:
-                            await self.conclude_giveaway(g_id)
+                    if ends_at <= now:
+                        await self.conclude_giveaway(g_id)
+                    else:
+                        max_parts = gaw.get("max_participants")
+                        if max_parts:
+                            cnt = await db.get_giveaway_entry_count(g_id)
+                            if cnt >= max_parts:
+                                await self.conclude_giveaway(g_id)
+                except Exception as gaw_err:
+                    logger.error(f"Error evaluating active giveaway #{gaw.get('giveaway_id', 'unknown')}: {gaw_err}", exc_info=True)
 
             # 2. Check pending Split or Steal giveaways for decision deadline expiration
             pending_gaws = await db.get_pending_decision_giveaways()
             for pgaw in pending_gaws:
-                deadline = pgaw.get("decision_deadline")
-                if not deadline:
-                    continue
-                if deadline.tzinfo is None:
-                    deadline = deadline.replace(tzinfo=timezone.utc)
+                try:
+                    deadline = pgaw.get("decision_deadline")
+                    if not deadline:
+                        continue
+                    if deadline.tzinfo is None:
+                        deadline = deadline.replace(tzinfo=timezone.utc)
 
-                if deadline <= now:
-                    await self.handle_expired_split_steal(pgaw["giveaway_id"])
+                    if deadline <= now:
+                        await self.handle_expired_split_steal(pgaw["giveaway_id"])
+                except Exception as pgaw_err:
+                    logger.error(f"Error evaluating pending giveaway #{pgaw.get('giveaway_id', 'unknown')}: {pgaw_err}", exc_info=True)
 
         except Exception as e:
             logger.error(f"Error in giveaway_check_loop: {e}")
@@ -2228,209 +2628,197 @@ class Giveaway(commands.GroupCog, name="giveaway", description="Giveaway managem
 
     async def conclude_giveaway(self, giveaway_id: int) -> Tuple[bool, List[int]]:
         """Concludes an active giveaway, handles Standard or Split or Steal resolution."""
-        db: DatabaseManager = getattr(self.bot, "db_manager", None)
-        if not db:
+        if giveaway_id in self._concluding_giveaways:
             return False, []
+        self._concluding_giveaways.add(giveaway_id)
 
-        giveaway = await db.get_giveaway(giveaway_id)
-        if not giveaway or giveaway["status"] not in ("active", "paused"):
-            return False, []
+        try:
+            db: DatabaseManager = getattr(self.bot, "db_manager", None)
+            if not db:
+                return False, []
 
-        entries = await db.get_giveaway_entries(giveaway_id)
-        winner_count = giveaway["winner_count"]
-        giveaway_type = giveaway.get("giveaway_type", "standard")
+            giveaway = await db.get_giveaway(giveaway_id)
+            if not giveaway or giveaway["status"] not in ("active", "paused"):
+                return False, []
 
-        # Build weighted entry pool
-        pool = []
-        for entry in entries:
-            u_id = entry["user_id"]
-            t_cnt = entry.get("ticket_count", 1)
-            pool.extend([u_id] * t_cnt)
+            entries = await db.get_giveaway_entries(giveaway_id)
+            winner_count = giveaway["winner_count"]
+            giveaway_type = giveaway.get("giveaway_type", "standard")
 
-        # ----------------------------------------------------
-        # SPLIT OR STEAL GAME THEORY WORKFLOW
-        # ----------------------------------------------------
-        if giveaway_type == "split_or_steal":
-            unique_participants = list(set(pool))
-            guild = self.bot.get_guild(giveaway["guild_id"])
-            channel = guild.get_channel(giveaway["channel_id"]) if guild else None
+            # Build weighted entry pool
+            pool = []
+            for entry in entries:
+                u_id = entry["user_id"]
+                t_cnt = entry.get("ticket_count", 1)
+                pool.extend([u_id] * t_cnt)
 
-            if len(unique_participants) < 2:
-                # Not enough entrants for a 2-player game theory match
-                status = "ended"
-                selected_winners = unique_participants[:1]
-                await db.end_giveaway(giveaway_id, status, selected_winners)
+            # ----------------------------------------------------
+            # SPLIT OR STEAL GAME THEORY WORKFLOW
+            # ----------------------------------------------------
+            if giveaway_type == "split_or_steal":
+                unique_participants = list(set(pool))
+                guild = self.bot.get_guild(giveaway["guild_id"])
+                channel = guild.get_channel(giveaway["channel_id"]) if guild else None
 
-                ended_embed = build_giveaway_embed(dict(giveaway), len(entries), is_ended=True, winners=selected_winners)
-                disabled_view = GiveawayView(giveaway_id, len(entries))
-                for item in disabled_view.children:
-                    item.disabled = True
+                if len(unique_participants) < 2:
+                    # Not enough entrants for a 2-player game theory match
+                    status = "ended"
+                    selected_winners = unique_participants[:1]
+                    await db.end_giveaway(giveaway_id, status, selected_winners)
+
+                    ended_view = GiveawayView(giveaway_id, len(entries), is_ended=True, winners=selected_winners, giveaway=dict(giveaway))
+                    if channel:
+                        try:
+                            msg = await channel.fetch_message(giveaway["message_id"])
+                            await msg.edit(embed=None, view=ended_view)
+                            if selected_winners:
+                                await channel.send(f"<@{selected_winners[0]}> won **{giveaway['prize']}** (Only 1 eligible entrant for Split & Steal)!")
+                            else:
+                                await channel.send(f"The Split or Steal giveaway for **{giveaway['prize']}** ended with no valid entries.")
+                        except Exception:
+                            pass
+                    return True, selected_winners
+
+                # Draw exactly 2 unique finalists with pool pruning
+                finalists = []
+                while len(finalists) < 2 and pool:
+                    chosen = random.choice(pool)
+                    if chosen not in finalists:
+                        finalists.append(chosen)
+                        pool = [u for u in pool if u != chosen]
+
+                now = datetime.now(timezone.utc)
+                dur_secs = giveaway.get("decision_duration_seconds") or 86400
+                decision_deadline = now + timedelta(seconds=dur_secs)
+
+                await db.set_giveaway_decision_pending(giveaway_id, finalists, decision_deadline)
+                updated_gaw = dict(await db.get_giveaway(giveaway_id))
+
+                # Edit channel message to show Decision Pending container
+                pending_view = GiveawayView(giveaway_id, len(entries), giveaway=updated_gaw)
 
                 if channel:
                     try:
                         msg = await channel.fetch_message(giveaway["message_id"])
-                        await msg.edit(embed=ended_embed, view=disabled_view)
-                        if selected_winners:
-                            await channel.send(f"<@{selected_winners[0]}> won **{giveaway['prize']}** (Only 1 eligible entrant for Split & Steal)!")
-                        else:
-                            await channel.send(f"The Split or Steal giveaway for **{giveaway['prize']}** ended with no valid entries.")
-                    except Exception:
-                        pass
-                return True, selected_winners
+                        await msg.edit(embed=None, view=pending_view)
+                        dead_ts = int(decision_deadline.timestamp())
+                        color = discord.Color(giveaway.get("color")) if giveaway.get("color") else get_random_giveaway_color(giveaway_id)
+                        finalists_desc = (
+                            f"Congratulations to the 2 drawn finalists! Both of you have been selected to compete for **{giveaway['prize']}**!\n\n"
+                            f"Private decision prompts have been sent to your Direct Messages. Check your DMs and lock in your secret choice before time runs out!\n\n"
+                            f"{EMOJI_REPLYCONT} **Finalists:** <@{finalists[0]}> & <@{finalists[1]}>\n"
+                            f"{EMOJI_REPLYCONT} **Decision Deadline:** <t:{dead_ts}:F> (<t:{dead_ts}:R>)\n"
+                            f"{EMOJI_REPLY} **Game Theory Matrix:**\n"
+                            f"• Both Split ➔ Shared Victory (50% / 50%)\n"
+                            f"• Steal vs Split ➔ Stealer takes 100%, Splitter 0%\n"
+                            f"• Both Steal ➔ Mutual Loss (nobody wins)"
+                        )
+                        finalists_view = create_v2_card_view(
+                            title=f"Split or Steal — Finalists Chosen",
+                            description=finalists_desc,
+                            footer=f"Giveaway ID: {giveaway_id} • Dexel Game Theory",
+                            accent_color=color,
+                        )
 
-            # Draw exactly 2 unique finalists
-            finalists = []
-            while len(finalists) < 2 and pool:
-                chosen = random.choice(pool)
-                if chosen not in finalists:
-                    finalists.append(chosen)
+                        await channel.send(
+                            content=f"<@{finalists[0]}> <@{finalists[1]}>",
+                            view=finalists_view,
+                            allowed_mentions=discord.AllowedMentions(users=True),
+                        )
+                    except Exception as e:
+                        logger.warning(f"Could not update channel on Split & Steal final draw: {e}")
 
-            now = datetime.now(timezone.utc)
-            decision_deadline = now + timedelta(hours=24)
+                # Send Educational Game Theory DM to both finalists
+                for f_id in finalists:
+                    try:
+                        u_obj = await self.bot.fetch_user(f_id)
+                        if u_obj:
+                            dm_view = SplitOrStealDMView(
+                                giveaway_id,
+                                f_id,
+                                self,
+                                prize=giveaway["prize"],
+                                guild_name=guild.name if guild else "the server",
+                            )
+                            await u_obj.send(view=dm_view)
+                    except Exception as e:
+                        logger.warning(f"Could not send Split or Steal DM to finalist {f_id}: {e}")
 
-            await db.set_giveaway_decision_pending(giveaway_id, finalists, decision_deadline)
-            updated_gaw = dict(await db.get_giveaway(giveaway_id))
+                return True, finalists
 
-            # Edit channel message to show Decision Pending embed
-            pending_embed = build_giveaway_embed(updated_gaw, len(entries))
-            disabled_view = GiveawayView(giveaway_id, len(entries))
-            for item in disabled_view.children:
-                item.disabled = True
+            # ----------------------------------------------------
+            # STANDARD GIVEAWAY WORKFLOW
+            # ----------------------------------------------------
+            selected_winners = []
+            if pool:
+                unique_participants = list(set(pool))
+                desired_count = min(winner_count, len(unique_participants))
+
+                while len(selected_winners) < desired_count and pool:
+                    chosen = random.choice(pool)
+                    if chosen not in selected_winners:
+                        selected_winners.append(chosen)
+                        pool = [u for u in pool if u != chosen]
+
+            status = "ended"
+            await db.end_giveaway(giveaway_id, status, selected_winners)
+
+            guild = self.bot.get_guild(giveaway["guild_id"])
+            channel = guild.get_channel(giveaway["channel_id"]) if guild else None
+
+            ended_view = GiveawayView(
+                giveaway_id,
+                len(entries),
+                is_ended=True,
+                winners=selected_winners,
+                giveaway=dict(giveaway),
+            )
 
             if channel:
                 try:
                     msg = await channel.fetch_message(giveaway["message_id"])
-                    await msg.edit(embed=pending_embed, view=disabled_view)
-                    dead_ts = int(decision_deadline.timestamp())
-                    finalists_embed = discord.Embed(
-                        title=f"Split or Steal — Finalists Chosen • {giveaway['prize']}",
-                        description=(
-                            f"Congratulations to the 2 drawn finalists! Both of you have been selected to compete for **{giveaway['prize']}**!\n\n"
-                            f"Private decision prompts have been sent to your Direct Messages. Check your DMs and lock in your secret choice before time runs out!"
-                        ),
-                        color=COLOR_DEFAULT,
-                    )
-                    finalists_embed.add_field(
-                        name="The Finalists",
-                        value=f"• **Player 1:** <@{finalists[0]}>\n• **Player 2:** <@{finalists[1]}>",
-                        inline=True,
-                    )
-                    finalists_embed.add_field(
-                        name="Decision Deadline",
-                        value=f"<t:{dead_ts}:F>\n*(<t:{dead_ts}:R>)*",
-                        inline=True,
-                    )
-                    finalists_embed.add_field(
-                        name="Game Theory Outcome Matrix",
-                        value=(
-                            "• **Split** + **Split** ➔ **Shared Victory!** Both split the prize equally (50/50)\n"
-                            "• **Steal** + **Split** ➔ **Solo Win!** Stealer takes 100%, Splitter gets 0%\n"
-                            "• **Steal** + **Steal** ➔ **Greed Penalty!** Mutual destruction, nobody wins anything"
-                        ),
-                        inline=False,
-                    )
-                    finalists_embed.set_footer(text=f"Giveaway ID: {giveaway_id} • Dexel Game Theory")
-
-                    await channel.send(
-                        content=f"<@{finalists[0]}> <@{finalists[1]}>",
-                        embed=finalists_embed,
-                        allowed_mentions=discord.AllowedMentions(users=True),
-                    )
+                    await msg.edit(embed=None, view=ended_view)
                 except Exception as e:
-                    logger.warning(f"Could not update channel on Split & Steal final draw: {e}")
+                    logger.error(f"Failed to edit giveaway end message {giveaway['message_id']}: {e}")
 
-            # Send Educational Game Theory DM to both finalists
-            for f_id in finalists:
-                other_id = finalists[1] if f_id == finalists[0] else finalists[0]
+                if selected_winners:
+                    w_mentions = ", ".join(f"<@{w}>" for w in selected_winners)
+                    announcement = f"Congratulations {w_mentions}! You won **{giveaway['prize']}**!"
+                else:
+                    announcement = f"The giveaway for **{giveaway['prize']}** has ended, but there were no valid entries."
+
                 try:
-                    u_obj = await self.bot.fetch_user(f_id)
-                    if u_obj:
-                        dm_view = SplitOrStealDMView(
-                            giveaway_id,
-                            f_id,
-                            self,
-                            prize=prize,
-                            guild_name=guild.name if guild else "the server",
+                    await channel.send(announcement)
+                except Exception:
+                    pass
+
+            # Send Auto-DM Notifications to Winners
+            claim_info = giveaway.get("claim_info") or "Please contact the giveaway host to claim your prize."
+            host_id = giveaway["host_id"]
+            prize_name = giveaway["prize"]
+            server_name = guild.name if guild else "the server"
+
+            for winner_id in selected_winners:
+                try:
+                    user = await self.bot.fetch_user(winner_id)
+                    if user:
+                        dm_view = create_v2_card_view(
+                            title="You Won a Giveaway!",
+                            description=f"Congratulations! You won **{prize_name}** in **{server_name}**!",
+                            fields=[
+                                ("Host", f"<@{host_id}>", True),
+                                ("Claim Instructions", claim_info, False),
+                            ],
+                            footer=f"Giveaway ID: {giveaway_id} • Dexel Bot",
+                            accent_color=COLOR_DEFAULT,
                         )
-                        await u_obj.send(view=dm_view)
+                        await user.send(view=dm_view)
                 except Exception as e:
-                    logger.warning(f"Could not send Split or Steal DM to finalist {f_id}: {e}")
+                    logger.warning(f"Could not send winner DM to user {winner_id}: {e}")
 
-            return True, finalists
-
-        # ----------------------------------------------------
-        # STANDARD GIVEAWAY WORKFLOW
-        # ----------------------------------------------------
-        selected_winners = []
-        if pool:
-            unique_participants = list(set(pool))
-            desired_count = min(winner_count, len(unique_participants))
-
-            while len(selected_winners) < desired_count and pool:
-                chosen = random.choice(pool)
-                if chosen not in selected_winners:
-                    selected_winners.append(chosen)
-
-        status = "ended"
-        await db.end_giveaway(giveaway_id, status, selected_winners)
-
-        guild = self.bot.get_guild(giveaway["guild_id"])
-        channel = guild.get_channel(giveaway["channel_id"]) if guild else None
-
-        ended_embed = build_giveaway_embed(
-            dict(giveaway),
-            len(entries),
-            is_ended=True,
-            winners=selected_winners,
-        )
-
-        disabled_view = GiveawayView(giveaway_id, len(entries))
-        for item in disabled_view.children:
-            item.disabled = True
-
-        if channel:
-            try:
-                msg = await channel.fetch_message(giveaway["message_id"])
-                await msg.edit(embed=ended_embed, view=disabled_view)
-            except Exception as e:
-                logger.error(f"Failed to edit giveaway end message {giveaway['message_id']}: {e}")
-
-            if selected_winners:
-                w_mentions = ", ".join(f"<@{w}>" for w in selected_winners)
-                announcement = f"Congratulations {w_mentions}! You won **{giveaway['prize']}**!"
-            else:
-                announcement = f"The giveaway for **{giveaway['prize']}** has ended, but there were no valid entries."
-
-            try:
-                await channel.send(announcement)
-            except Exception:
-                pass
-
-        # Send Auto-DM Notifications to Winners
-        claim_info = giveaway.get("claim_info") or "Please contact the giveaway host to claim your prize."
-        host_id = giveaway["host_id"]
-        prize_name = giveaway["prize"]
-        server_name = guild.name if guild else "the server"
-
-        for winner_id in selected_winners:
-            try:
-                user = await self.bot.fetch_user(winner_id)
-                if user:
-                    dm_view = create_v2_card_view(
-                        title="You Won a Giveaway!",
-                        description=f"Congratulations! You won **{prize_name}** in **{server_name}**!",
-                        fields=[
-                            ("Host", f"<@{host_id}>", True),
-                            ("Claim Instructions", claim_info, False),
-                        ],
-                        footer=f"Giveaway ID: {giveaway_id} • Dexel Bot",
-                        accent_color=COLOR_DEFAULT,
-                    )
-                    await user.send(view=dm_view)
-            except Exception as e:
-                logger.warning(f"Could not send winner DM to user {winner_id}: {e}")
-
-        return True, selected_winners
+            return True, selected_winners
+        finally:
+            self._concluding_giveaways.discard(giveaway_id)
 
     async def resolve_split_steal(self, giveaway_id: int):
         """Evaluates decisions once both finalists have submitted their choices."""
@@ -2530,27 +2918,27 @@ class Giveaway(commands.GroupCog, name="giveaway", description="Giveaway managem
 
         # Update Channel Message
         entries_count = await db.get_giveaway_entry_count(giveaway_id)
-        ended_embed = build_giveaway_embed(updated_gaw, entries_count, is_ended=True, winners=winners)
-        disabled_view = GiveawayView(giveaway_id, entries_count)
-        for item in disabled_view.children:
-            item.disabled = True
+        ended_view = GiveawayView(giveaway_id, entries_count, is_ended=True, winners=winners, giveaway=updated_gaw)
 
         if channel:
             try:
                 msg = await channel.fetch_message(giveaway["message_id"])
-                await msg.edit(embed=ended_embed, view=disabled_view)
+                await msg.edit(embed=None, view=ended_view)
 
-                reveal_embed = discord.Embed(
-                    title=outcome_title,
-                    description=outcome_desc,
-                    color=color,
+                reveal_desc = (
+                    f"{outcome_desc}\n\n"
+                    f"{EMOJI_REPLYCONT} **Player 1 ({name1}):** **{c1.upper()}** (<@{p1}>)\n"
+                    f"{EMOJI_REPLY} **Player 2 ({name2}):** **{c2.upper()}** (<@{p2}>)"
                 )
-                reveal_embed.add_field(name=f"Player 1 ({name1})", value=f"**{c1.upper()}** (<@{p1}>)", inline=True)
-                reveal_embed.add_field(name=f"Player 2 ({name2})", value=f"**{c2.upper()}** (<@{p2}>)", inline=True)
-                reveal_embed.set_footer(text=f"Giveaway ID: {giveaway_id} • Game Theory Results")
+                reveal_view = create_v2_card_view(
+                    title=f"{EMOJI_GIFT} {outcome_title}",
+                    description=reveal_desc,
+                    footer=f"Giveaway ID: {giveaway_id} • Game Theory Results",
+                    accent_color=color,
+                )
                 await channel.send(
                     content=f"<@{p1}> <@{p2}>",
-                    embed=reveal_embed,
+                    view=reveal_view,
                     allowed_mentions=discord.AllowedMentions(users=True),
                 )
             except Exception as e:
@@ -2581,21 +2969,25 @@ class Giveaway(commands.GroupCog, name="giveaway", description="Giveaway managem
         if not giveaway or giveaway["status"] != "decision_pending":
             return
 
+        # Mark giveaway as decision_expired so it does not loop spam
+        await db.set_giveaway_decision_expired(giveaway_id)
+        updated_gaw = dict(await db.get_giveaway(giveaway_id))
+
         guild = self.bot.get_guild(giveaway["guild_id"])
         channel = guild.get_channel(giveaway["channel_id"]) if guild else None
-
-        finalists = giveaway.get("winners") or []
-        if isinstance(finalists, str):
-            try:
-                finalists = json.loads(finalists)
-            except Exception:
-                finalists = []
-
         host_id = giveaway["host_id"]
-        prize = giveaway["prize"]
 
         if channel:
-            reroll_view = SplitOrStealRerollView(self, giveaway_id, host_id)
+            try:
+                msg = await channel.fetch_message(giveaway["message_id"])
+                cnt = await db.get_giveaway_entry_count(giveaway_id)
+                expired_view = GiveawayView(giveaway_id, cnt, is_ended=True, giveaway=updated_gaw)
+                await msg.edit(embed=None, view=expired_view)
+            except Exception:
+                pass
+
+            color = discord.Color(updated_gaw.get("color")) if updated_gaw.get("color") else get_random_giveaway_color(giveaway_id)
+            reroll_view = SplitOrStealRerollView(self, giveaway_id, host_id, accent_color=color)
             try:
                 await channel.send(view=reroll_view)
             except Exception:
@@ -2624,28 +3016,39 @@ class Giveaway(commands.GroupCog, name="giveaway", description="Giveaway managem
             chosen = random.choice(pool)
             if chosen not in finalists:
                 finalists.append(chosen)
+                pool = [u for u in pool if u != chosen]
 
         now = datetime.now(timezone.utc)
-        decision_deadline = now + timedelta(hours=24)
+        dur_secs = giveaway.get("decision_duration_seconds") or 86400
+        decision_deadline = now + timedelta(seconds=dur_secs)
 
         await db.set_giveaway_decision_pending(giveaway_id, finalists, decision_deadline)
         updated_gaw = dict(await db.get_giveaway(giveaway_id))
 
         channel = guild.get_channel(giveaway["channel_id"]) if guild else None
+        color = discord.Color(giveaway.get("color")) if giveaway.get("color") else get_random_giveaway_color(giveaway_id)
         if channel:
+            if giveaway.get("message_id"):
+                try:
+                    msg = await channel.fetch_message(giveaway["message_id"])
+                    cnt = await db.get_giveaway_entry_count(giveaway_id)
+                    pending_view = GiveawayView(giveaway_id, cnt, giveaway=updated_gaw)
+                    await msg.edit(embed=None, view=pending_view)
+                except Exception:
+                    pass
+
             dead_ts = int(decision_deadline.timestamp())
+            reroll_desc = (
+                f"New finalists have been drawn for **{giveaway['prize']}**!\n\n"
+                f"Private decision prompts have been dispatched to your DMs. Lock in your secret choice before the new deadline expires!\n\n"
+                f"{EMOJI_REPLYCONT} **New Finalists:** <@{finalists[0]}> & <@{finalists[1]}>\n"
+                f"{EMOJI_REPLY} **New Deadline:** <t:{dead_ts}:F> (<t:{dead_ts}:R>)"
+            )
             reroll_view = create_v2_card_view(
-                title=f"Split or Steal — Finalists Rerolled • {giveaway['prize']}",
-                description=(
-                    f"New finalists have been drawn for **{giveaway['prize']}**!\n\n"
-                    f"Private decision prompts have been dispatched to your DMs. Lock in your secret choice before the new deadline expires!"
-                ),
-                fields=[
-                    ("New Finalists", f"• **Player 1:** <@{finalists[0]}>\n• **Player 2:** <@{finalists[1]}>", True),
-                    ("New Deadline", f"<t:{dead_ts}:F>\n*(<t:{dead_ts}:R>)*", True),
-                ],
+                title=f"{EMOJI_GIFT} Split or Steal — Finalists Rerolled",
+                description=reroll_desc,
                 footer=f"Giveaway ID: {giveaway_id} • Dexel Game Theory",
-                accent_color=COLOR_DEFAULT,
+                accent_color=color,
             )
             await channel.send(
                 content=f"<@{finalists[0]}> <@{finalists[1]}>",
@@ -2696,9 +3099,8 @@ class Giveaway(commands.GroupCog, name="giveaway", description="Giveaway managem
                 msg = await channel.fetch_message(giveaway["message_id"])
                 cnt = await db.get_giveaway_entry_count(giveaway_id)
                 updated_gaw = dict(await db.get_giveaway(giveaway_id))
-                embed = build_giveaway_embed(updated_gaw, cnt)
-                view = GiveawayView(giveaway_id, cnt, is_paused=True)
-                await msg.edit(embed=embed, view=view)
+                view = GiveawayView(giveaway_id, cnt, is_paused=True, giveaway=updated_gaw)
+                await msg.edit(embed=None, view=view)
             except Exception as e:
                 logger.warning(f"Could not update message for paused giveaway {giveaway_id}: {e}")
 
@@ -2741,9 +3143,8 @@ class Giveaway(commands.GroupCog, name="giveaway", description="Giveaway managem
                 msg = await channel.fetch_message(giveaway["message_id"])
                 cnt = await db.get_giveaway_entry_count(giveaway_id)
                 updated_gaw = dict(await db.get_giveaway(giveaway_id))
-                embed = build_giveaway_embed(updated_gaw, cnt)
-                view = GiveawayView(giveaway_id, cnt, is_paused=False)
-                await msg.edit(embed=embed, view=view)
+                view = GiveawayView(giveaway_id, cnt, is_paused=False, giveaway=updated_gaw)
+                await msg.edit(embed=None, view=view)
             except Exception as e:
                 logger.warning(f"Could not update message for resumed giveaway {giveaway_id}: {e}")
 
@@ -2854,9 +3255,8 @@ class Giveaway(commands.GroupCog, name="giveaway", description="Giveaway managem
                 msg = await channel.fetch_message(giveaway["message_id"])
                 cnt = await db.get_giveaway_entry_count(giveaway_id)
                 updated_gaw = dict(await db.get_giveaway(giveaway_id))
-                embed = build_giveaway_embed(updated_gaw, cnt)
-                view = GiveawayView(giveaway_id, cnt, is_paused=(updated_gaw.get("status") == "paused"))
-                await msg.edit(embed=embed, view=view)
+                view = GiveawayView(giveaway_id, cnt, is_paused=(updated_gaw.get("status") == "paused"), giveaway=updated_gaw)
+                await msg.edit(embed=None, view=view)
             except Exception as e:
                 logger.warning(f"Could not update edited message {giveaway_id}: {e}")
 
@@ -2910,8 +3310,10 @@ class Giveaway(commands.GroupCog, name="giveaway", description="Giveaway managem
             mult_dist[t] = mult_dist.get(t, 0) + 1
 
         mult_lines = []
-        for t in sorted(mult_dist.keys()):
-            mult_lines.append(f"• **{t}x tickets:** {mult_dist[t]} entrant(s)")
+        keys = sorted(mult_dist.keys())
+        for idx, t in enumerate(keys):
+            prefix = EMOJI_REPLY if idx == len(keys) - 1 else EMOJI_REPLYCONT
+            mult_lines.append(f"{prefix} **{t}x tickets:** {mult_dist[t]} entrant(s)")
 
         prize = giveaway["prize"]
         host_id = giveaway["host_id"]
@@ -2921,10 +3323,12 @@ class Giveaway(commands.GroupCog, name="giveaway", description="Giveaway managem
         top_lines = []
         if entries_records:
             top_sorted = sorted(entries_records, key=lambda x: x["ticket_count"], reverse=True)[:5]
-            for idx, e in enumerate(top_sorted, 1):
+            for idx, e in enumerate(top_sorted):
                 pct, _ = calculate_win_probability(e["ticket_count"], total_tickets, giveaway["winner_count"])
-                top_lines.append(f"`{idx}.` <@{e['user_id']}> — **{e['ticket_count']} tickets** (`~{pct}%` chance)")
+                prefix = EMOJI_REPLY if idx == len(top_sorted) - 1 else EMOJI_REPLYCONT
+                top_lines.append(f"{prefix} <@{e['user_id']}> — **{e['ticket_count']} tickets** (`~{pct}%` chance)")
 
+        color = discord.Color(giveaway.get("color")) if giveaway.get("color") else get_random_giveaway_color(giveaway_id)
         action_view = GiveawayInfoActionView(
             cog=self,
             giveaway_id=giveaway_id,
@@ -2938,6 +3342,7 @@ class Giveaway(commands.GroupCog, name="giveaway", description="Giveaway managem
             avg_tickets=avg_tickets,
             mult_lines=mult_lines,
             top_lines=top_lines,
+            accent_color=color,
         )
         await interaction.followup.send(view=action_view, ephemeral=True)
 
@@ -2964,8 +3369,13 @@ class Giveaway(commands.GroupCog, name="giveaway", description="Giveaway managem
 
         success, winners = await self.conclude_giveaway(giveaway_id)
         if success:
+            color = discord.Color(giveaway.get("color")) if giveaway.get("color") else get_random_giveaway_color(giveaway_id)
             w_str = ", ".join(f"<@{w}>" for w in winners) if winners else "No valid entries"
-            res_view = create_v2_card_view("Giveaway Concluded", f"Giveaway `{giveaway_id}` has been ended early.\n\n• **Winners:** {w_str}")
+            res_view = create_v2_card_view(
+                f"{EMOJI_GIFT} Giveaway Concluded",
+                f"Giveaway `{giveaway_id}` has been ended early.\n\n{EMOJI_REPLY} **Winners:** {w_str}",
+                accent_color=color,
+            )
             await interaction.followup.send(view=res_view, ephemeral=True)
         else:
             await interaction.followup.send(f"Failed to end giveaway `{giveaway_id}`.", ephemeral=True)
@@ -3030,14 +3440,17 @@ class Giveaway(commands.GroupCog, name="giveaway", description="Giveaway managem
             chosen = random.choice(pool)
             if chosen not in new_winners:
                 new_winners.append(chosen)
+                pool = [u for u in pool if u != chosen]
 
         updated_winners = list(existing_winners.union(new_winners))
         await db.end_giveaway(giveaway_id, "ended", updated_winners)
 
+        color = discord.Color(giveaway.get("color")) if giveaway.get("color") else get_random_giveaway_color(giveaway_id)
         w_mentions = ", ".join(f"<@{w}>" for w in new_winners)
         reroll_view = create_v2_card_view(
-            title="Giveaway Rerolled",
-            description=f"**New Winner(s)** for giveaway `{giveaway_id}` ({giveaway['prize']}):\n{w_mentions}",
+            title=f"{EMOJI_GIFT} Giveaway Rerolled",
+            description=f"**New Winner(s)** for giveaway `{giveaway_id}` ({giveaway['prize']}):\n{EMOJI_REPLY} {w_mentions}",
+            accent_color=color,
         )
         await interaction.followup.send(view=reroll_view)
 
@@ -3048,11 +3461,8 @@ class Giveaway(commands.GroupCog, name="giveaway", description="Giveaway managem
                 msg = await channel.fetch_message(giveaway["message_id"])
                 updated_gaw = dict(await db.get_giveaway(giveaway_id))
                 cnt = await db.get_giveaway_entry_count(giveaway_id)
-                embed = build_giveaway_embed(updated_gaw, cnt, is_ended=True, winners=updated_winners)
-                disabled_view = GiveawayView(giveaway_id, cnt)
-                for item in disabled_view.children:
-                    item.disabled = True
-                await msg.edit(embed=embed, view=disabled_view)
+                view = GiveawayView(giveaway_id, cnt, is_ended=True, winners=updated_winners, giveaway=updated_gaw)
+                await msg.edit(embed=None, view=view)
             except Exception:
                 pass
 
@@ -3061,13 +3471,15 @@ class Giveaway(commands.GroupCog, name="giveaway", description="Giveaway managem
             try:
                 user = await self.bot.fetch_user(w_id)
                 if user:
+                    dm_desc = (
+                        f"Congratulations! You won **{giveaway['prize']}** in **{guild.name if guild else 'the server'}**!\n\n"
+                        f"{EMOJI_REPLYCONT} **Host:** <@{giveaway['host_id']}>\n"
+                        f"{EMOJI_REPLY} **Claim Instructions:** {claim_info}"
+                    )
                     dm_view = create_v2_card_view(
-                        title="You Won a Reroll Giveaway!",
-                        description=f"Congratulations! You won **{giveaway['prize']}** in **{guild.name if guild else 'the server'}**!",
-                        fields=[
-                            ("Host", f"<@{giveaway['host_id']}>", True),
-                            ("Claim Instructions", claim_info, False),
-                        ],
+                        title=f"{EMOJI_GIFT} You Won a Reroll Giveaway!",
+                        description=dm_desc,
+                        accent_color=color,
                     )
                     await user.send(view=dm_view)
             except Exception:
@@ -3090,7 +3502,7 @@ class Giveaway(commands.GroupCog, name="giveaway", description="Giveaway managem
             await interaction.followup.send(f"Giveaway `{giveaway_id}` not found.", ephemeral=True)
             return
 
-        if giveaway["status"] not in ("active", "paused", "decision_pending"):
+        if giveaway["status"] not in ("active", "paused", "decision_pending", "decision_expired"):
             await interaction.followup.send(f"Giveaway `{giveaway_id}` is not active.", ephemeral=True)
             return
 
@@ -3098,21 +3510,23 @@ class Giveaway(commands.GroupCog, name="giveaway", description="Giveaway managem
 
         guild = interaction.guild
         channel = guild.get_channel(giveaway["channel_id"]) if guild else None
+        gaw_dict = dict(giveaway)
+        gaw_dict["status"] = "cancelled"
+        color = discord.Color(giveaway.get("color")) if giveaway.get("color") else get_random_giveaway_color(giveaway_id)
         if channel:
             try:
                 msg = await channel.fetch_message(giveaway["message_id"])
                 cnt = await db.get_giveaway_entry_count(giveaway_id)
-                embed = build_giveaway_embed(dict(giveaway), cnt, is_ended=True, winners=[])
-
-                disabled_view = GiveawayView(giveaway_id, cnt)
-                for item in disabled_view.children:
-                    item.disabled = True
-
-                await msg.edit(embed=embed, view=disabled_view)
+                view = GiveawayView(giveaway_id, cnt, is_ended=True, winners=[], giveaway=gaw_dict)
+                await msg.edit(embed=None, view=view)
             except Exception:
                 pass
 
-        cancelled_res = create_v2_card_view("Giveaway Cancelled", f"Giveaway `{giveaway_id}` has been cancelled.")
+        cancelled_res = create_v2_card_view(
+            "Giveaway Cancelled",
+            f"Giveaway `{giveaway_id}` has been cancelled.",
+            accent_color=color,
+        )
         await interaction.followup.send(view=cancelled_res, ephemeral=True)
 
     @app_commands.command(name="list", description="List all active and paused giveaways in this server")
@@ -3125,17 +3539,17 @@ class Giveaway(commands.GroupCog, name="giveaway", description="Giveaway managem
             await interaction.followup.send("Database unavailable.", ephemeral=True)
             return
 
-        active_gaws = await db.get_active_giveaways(interaction.guild_id, include_paused=True)
+        active_gaws = await db.get_active_giveaways(interaction.guild_id, include_paused=True, include_decision_pending=True)
         if not active_gaws:
             no_gaw_view = create_v2_card_view(
-                title=f"Giveaways — {interaction.guild.name}",
+                title=f"{EMOJI_GIFT} Giveaways — {interaction.guild.name}",
                 description="There are currently no active or paused giveaways in this server.",
             )
             await interaction.followup.send(view=no_gaw_view)
             return
 
         lines = []
-        for gaw in active_gaws:
+        for i, gaw in enumerate(active_gaws):
             g_id = gaw["giveaway_id"]
             prize = gaw["prize"]
             ends_at = gaw["ends_at"]
@@ -3149,11 +3563,20 @@ class Giveaway(commands.GroupCog, name="giveaway", description="Giveaway managem
                 ts = int(datetime.now(timezone.utc).timestamp())
 
             type_badge = " [Split & Steal]" if g_type == "split_or_steal" else ""
-            tag = "[PAUSED]" if status == "paused" else f"Ends <t:{ts}:R>"
-            lines.append(f"• **ID `{g_id}`:** **{prize}**{type_badge} | `{cnt} entries` | {tag}")
+            if status == "paused":
+                tag = "[PAUSED]"
+            elif status == "decision_pending":
+                tag = "[FINAL ROUND DECIDING]"
+            elif status == "decision_expired":
+                tag = "[DECISION EXPIRED - AWAITING REROLL]"
+            else:
+                tag = f"Ends <t:{ts}:R>"
+
+            prefix = EMOJI_REPLY if i == len(active_gaws) - 1 else EMOJI_REPLYCONT
+            lines.append(f"{prefix} **ID `{g_id}`:** **{prize}**{type_badge} | `{cnt} entries` | {tag}")
 
         list_view = create_v2_card_view(
-            title=f"Active Giveaways — {interaction.guild.name}",
+            title=f"{EMOJI_GIFT} Active Giveaways — {interaction.guild.name}",
             description="\n".join(lines),
             accent_color=COLOR_DEFAULT,
         )

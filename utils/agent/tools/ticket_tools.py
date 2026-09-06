@@ -203,10 +203,11 @@ async def search_faq(ctx: ToolContext, query: str) -> Dict[str, Any]:
             logger.error(f"[ticket_tools.search_faq] Error during FAQ RAG lookup: {e}")
 
     guidance = {
-        "bot_overview": "Dexel is a multi-purpose Discord bot with autonomous ReAct AI, tickets, moderation, giveaways, and server utilities.",
+        "bot_overview": "Dexel is a multi-purpose Discord bot with autonomous ReAct AI, music streaming, tickets, moderation, and server utilities.",
         "ticket_commands": "Admins configure ticketing via `/ticket config`. Users/staff can close tickets via `/ticket close` or button.",
-        "ai_features": "Use `/ai chat` for direct AI assistance, `/ai usage` to check daily token quotas and purchased tokens.",
-        "moderation_commands": "Moderation commands include `/warn`, `/mute`, `/kick`, `/ban`, `/lock`, `/purge`, `/modlogs`.",
+        "ai_features": "Use `/ai chat` for direct AI assistance, `/ai usage` to check daily token quotas, or `/ai keys` to configure custom API keys.",
+        "moderation_commands": "Moderation commands include `/warn`, `/timeout`, `/kick`, `/ban`, `/nuke`, `/slowmode`, `/dehoist`, `/autolog`, `/modlogs`.",
+        "music_and_games": "Stream music with `/play`, `/queue`, `/nowplaying`, `/skip`, `/volume`, `/loop`. Server games include `/counting`.",
     }
 
     return {

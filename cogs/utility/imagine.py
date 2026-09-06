@@ -61,7 +61,8 @@ class Imagine(commands.Cog):
         nologo: bool = True,
         seed: Optional[int] = None,
     ) -> None:
-        await interaction.response.defer()
+        from utils.decorators import should_be_ephemeral
+        await interaction.response.defer(ephemeral=should_be_ephemeral(interaction))
 
         clean_prompt = prompt.strip()
         if not clean_prompt:

@@ -134,10 +134,12 @@ class ImagineView(discord.ui.View):
 
         if db:
             usage = await db.get_daily_token_usage(interaction.user.id)
-            if token_cost > usage["remaining"]:
+            total_available = usage.get("total_remaining", usage.get("remaining", 0))
+            if token_cost > total_available:
                 await interaction.followup.send(
                     f"Token limit reached. Generating with **{model_info['name']}** requires `{token_cost:,}` tokens. "
-                    f"You have `{usage['remaining']:,}` tokens remaining today out of `{usage['max_limit']:,}`.",
+                    f"You have `{total_available:,}` tokens available (`{usage['remaining']:,}` daily). "
+                    f"Tokens reset daily at 00:00 UTC or you can configure personal API keys with `/ai keys`.",
                     ephemeral=True,
                 )
                 return
@@ -290,13 +292,14 @@ async def generate_image(
     if ctx.db and hasattr(ctx.db, "get_daily_token_usage"):
         try:
             usage = await ctx.db.get_daily_token_usage(ctx.author_id)
-            if token_cost > usage["remaining"]:
+            total_available = usage.get("total_remaining", usage.get("remaining", 0))
+            if token_cost > total_available:
                 return {
                     "error": (
                         f"AI token allowance exceeded. Generating an image with **{model_info['name']}** requires `{token_cost:,}` tokens, "
-                        f"but you only have `{usage['remaining']:,}` tokens remaining today out of `{usage['max_limit']:,}`."
+                        f"but you only have `{total_available:,}` tokens available (`{usage['remaining']:,}` daily)."
                     ),
-                    "recovery_hint": "Try using 'dreamshaper' (25,000 tokens) for a lightweight alternative, or wait for the daily quota reset at 00:00 UTC.",
+                    "recovery_hint": "Try using 'dreamshaper' (25,000 tokens) for a lightweight alternative, configure custom keys with /ai keys, or wait for daily reset at 00:00 UTC.",
                 }
         except Exception:
             pass

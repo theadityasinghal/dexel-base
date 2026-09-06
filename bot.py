@@ -36,6 +36,15 @@ class Dexel(commands.Bot):
         self.rate_limiter: GlobalRateLimiter = GlobalRateLimiter(self)
         self.start_time: discord.datetime = discord.utils.utcnow()
 
+    def get_db(self) -> DatabaseManager | None:
+        """Accessor returning the active DatabaseManager instance."""
+        if self.db_manager:
+            return self.db_manager
+        if self.db_pool:
+            self.db_manager = DatabaseManager(self.db_pool)
+            return self.db_manager
+        return None
+
     async def on_error(self, event_method: str, *args: Any, **kwargs: Any) -> None:
         """Global listener for unhandled exceptions in event listeners."""
         logger.error(f"Unhandled exception in listener '{event_method}'", exc_info=True)

@@ -35,7 +35,8 @@ class LeetCode(commands.Cog):
     @command_cooldown(1, 3.0)
     @app_commands.describe(userid="The LeetCode username to look up")
     async def leetcode(self, interaction: discord.Interaction, userid: str) -> None:
-        await interaction.response.defer()
+        from utils.decorators import should_be_ephemeral
+        await interaction.response.defer(ephemeral=should_be_ephemeral(interaction))
 
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:

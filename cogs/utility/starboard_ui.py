@@ -48,6 +48,22 @@ class StarboardThresholdModal(discord.ui.Modal, title="Configure Star Threshold"
         self.parent_view.invalidate_cog_cache()
         await self.parent_view.update_view(interaction)
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        import logging
+        logging.getLogger("dexel.starboard").error(f"Error in StarboardThresholdModal: {error}", exc_info=error)
+        try:
+            err_view = create_v2_card_view(
+                title="Configuration Error",
+                description="An error occurred while saving the threshold. Please try again.",
+                accent_color=COLOR_DEFAULT,
+            )
+            if not interaction.response.is_done():
+                await interaction.response.send_message(view=err_view, ephemeral=True)
+            else:
+                await interaction.followup.send(view=err_view, ephemeral=True)
+        except Exception:
+            pass
+
 
 # --- Star Emoji Modal ---
 class StarboardEmojiModal(discord.ui.Modal, title="Configure Star Emoji"):
@@ -71,6 +87,22 @@ class StarboardEmojiModal(discord.ui.Modal, title="Configure Star Emoji"):
             new_val = parsed.name
         elif parsed.is_custom_emoji() and parsed.id is not None:
             new_val = str(parsed)
+            # Warn if custom emoji is not accessible in this guild
+            guild_emoji = discord.utils.get(self.parent_view.guild.emojis, id=parsed.id)
+            bot_emoji = self.parent_view.bot.get_emoji(parsed.id)
+            if not guild_emoji and not bot_emoji:
+                warn_view = create_v2_card_view(
+                    title="⚠️ External Custom Emoji",
+                    description=(
+                        f"The emoji `{new_val}` is from an external server that Dexel does not share. "
+                        "Members without Discord Nitro will not be able to use it."
+                    ),
+                    accent_color=discord.Color.orange(),
+                )
+                try:
+                    await interaction.response.send_message(view=warn_view, ephemeral=True)
+                except Exception:
+                    pass
         else:
             err_view = create_v2_card_view(
                 title="❌ Invalid Emoji",
@@ -87,6 +119,22 @@ class StarboardEmojiModal(discord.ui.Modal, title="Configure Star Emoji"):
         self.parent_view.invalidate_cog_cache()
         await self.parent_view.update_view(interaction)
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        import logging
+        logging.getLogger("dexel.starboard").error(f"Error in StarboardEmojiModal: {error}", exc_info=error)
+        try:
+            err_view = create_v2_card_view(
+                title="Configuration Error",
+                description="An error occurred while saving the emoji. Please try again.",
+                accent_color=COLOR_DEFAULT,
+            )
+            if not interaction.response.is_done():
+                await interaction.response.send_message(view=err_view, ephemeral=True)
+            else:
+                await interaction.followup.send(view=err_view, ephemeral=True)
+        except Exception:
+            pass
+
 
 # --- Main Starboard Dashboard View (Components V2 Only) ---
 class StarboardDashboardView(ModernV2LayoutView):
@@ -96,18 +144,21 @@ class StarboardDashboardView(ModernV2LayoutView):
     """
 
     def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild, data: Dict[str, Any]):
-        super().__init__(timeout=300)
+        super().__init__(timeout=900.0)
         self.bot = bot
         self.author_id = author_id
         self.guild = guild
         self.data = dict(data)
+        self._is_updating = False
         self.build_components()
 
     async def get_db(self) -> Any:
+        if hasattr(self.bot, "get_db"):
+            return await self.bot.get_db()
         db = getattr(self.bot, "db_manager", None)
-        if not db and getattr(self.bot, "db_pool", None):
+        if not db and getattr(self.bot, "supabase_db", None):
             from utils.db import DatabaseManager
-            db = DatabaseManager(self.bot.db_pool)
+            db = DatabaseManager(self.bot.supabase_db)
         return db
 
     def invalidate_cog_cache(self) -> None:
@@ -133,7 +184,10 @@ class StarboardDashboardView(ModernV2LayoutView):
 
         self.build_components()
         if interaction.response.is_done():
-            await interaction.message.edit(view=self)
+            if getattr(interaction, "message", None):
+                await interaction.message.edit(view=self)
+            else:
+                await interaction.edit_original_response(view=self)
         else:
             await interaction.response.edit_message(view=self)
 
@@ -273,41 +327,92 @@ class StarboardDashboardView(ModernV2LayoutView):
     # --- Callbacks ---
 
     async def _on_channel_selected(self, interaction: discord.Interaction) -> None:
-        values = interaction.data.get("values", [])
-        channel_id = int(values[0]) if values else None
-        self.data["channel_id"] = channel_id
-        db = await self.get_db()
-        if db:
-            await db.update_starboard_config(self.guild.id, channel_id=channel_id)
-        self.invalidate_cog_cache()
-        await self.update_view(interaction)
+        if self._is_updating:
+            await interaction.response.defer()
+            return
+        self._is_updating = True
+        try:
+            values = interaction.data.get("values", [])
+            channel_id = int(values[0]) if values else None
+            
+            # Check permissions if a channel is selected
+            if channel_id:
+                ch = self.guild.get_channel(channel_id)
+                if ch:
+                    perms = ch.permissions_for(self.guild.me)
+                    if not (perms.send_messages and perms.embed_links and perms.view_channel):
+                        warn_card = create_v2_card_view(
+                            title="⚠️ Missing Permissions in Channel",
+                            description=(
+                                f"Dexel lacks **View Channel**, **Send Messages**, or **Embed Links** permissions in <#{channel_id}>.\n\n"
+                                f"Please grant Dexel these permissions so starboard posts can be delivered."
+                            ),
+                            accent_color=discord.Color.orange(),
+                        )
+                        try:
+                            if not interaction.response.is_done():
+                                await interaction.response.send_message(view=warn_card, ephemeral=True)
+                            else:
+                                await interaction.followup.send(view=warn_card, ephemeral=True)
+                        except Exception:
+                            pass
+
+            self.data["channel_id"] = channel_id
+            db = await self.get_db()
+            if db:
+                await db.update_starboard_config(self.guild.id, channel_id=channel_id)
+            self.invalidate_cog_cache()
+            await self.update_view(interaction)
+        finally:
+            self._is_updating = False
 
     async def _toggle_enabled(self, interaction: discord.Interaction) -> None:
-        new_val = not self.data.get("enabled", True)
-        self.data["enabled"] = new_val
-        db = await self.get_db()
-        if db:
-            await db.update_starboard_config(self.guild.id, enabled=new_val)
-        self.invalidate_cog_cache()
-        await self.update_view(interaction)
+        if self._is_updating:
+            await interaction.response.defer()
+            return
+        self._is_updating = True
+        try:
+            new_val = not self.data.get("enabled", True)
+            self.data["enabled"] = new_val
+            db = await self.get_db()
+            if db:
+                await db.update_starboard_config(self.guild.id, enabled=new_val)
+            self.invalidate_cog_cache()
+            await self.update_view(interaction)
+        finally:
+            self._is_updating = False
 
     async def _toggle_self_star(self, interaction: discord.Interaction) -> None:
-        new_val = not self.data.get("allow_self_star", True)
-        self.data["allow_self_star"] = new_val
-        db = await self.get_db()
-        if db:
-            await db.update_starboard_config(self.guild.id, allow_self_star=new_val)
-        self.invalidate_cog_cache()
-        await self.update_view(interaction)
+        if self._is_updating:
+            await interaction.response.defer()
+            return
+        self._is_updating = True
+        try:
+            new_val = not self.data.get("allow_self_star", True)
+            self.data["allow_self_star"] = new_val
+            db = await self.get_db()
+            if db:
+                await db.update_starboard_config(self.guild.id, allow_self_star=new_val)
+            self.invalidate_cog_cache()
+            await self.update_view(interaction)
+        finally:
+            self._is_updating = False
 
     async def _toggle_allow_bots(self, interaction: discord.Interaction) -> None:
-        new_val = not self.data.get("allow_bots", False)
-        self.data["allow_bots"] = new_val
-        db = await self.get_db()
-        if db:
-            await db.update_starboard_config(self.guild.id, allow_bots=new_val)
-        self.invalidate_cog_cache()
-        await self.update_view(interaction)
+        if self._is_updating:
+            await interaction.response.defer()
+            return
+        self._is_updating = True
+        try:
+            new_val = not self.data.get("allow_bots", False)
+            self.data["allow_bots"] = new_val
+            db = await self.get_db()
+            if db:
+                await db.update_starboard_config(self.guild.id, allow_bots=new_val)
+            self.invalidate_cog_cache()
+            await self.update_view(interaction)
+        finally:
+            self._is_updating = False
 
     async def _open_threshold_modal(self, interaction: discord.Interaction) -> None:
         modal = StarboardThresholdModal(self, self.data.get("threshold", 3))
@@ -318,30 +423,44 @@ class StarboardDashboardView(ModernV2LayoutView):
         await interaction.response.send_modal(modal)
 
     async def _on_ignore_channels_selected(self, interaction: discord.Interaction) -> None:
-        values = interaction.data.get("values", [])
-        channel_ids = [int(v) for v in values]
-        self.data["ignore_channels"] = channel_ids
-        db = await self.get_db()
-        if db:
-            await db.update_starboard_config(self.guild.id, ignore_channels=channel_ids)
-        self.invalidate_cog_cache()
-        await self.update_view(interaction)
+        if self._is_updating:
+            await interaction.response.defer()
+            return
+        self._is_updating = True
+        try:
+            values = interaction.data.get("values", [])
+            channel_ids = [int(v) for v in values]
+            self.data["ignore_channels"] = channel_ids
+            db = await self.get_db()
+            if db:
+                await db.update_starboard_config(self.guild.id, ignore_channels=channel_ids)
+            self.invalidate_cog_cache()
+            await self.update_view(interaction)
+        finally:
+            self._is_updating = False
 
     async def _reset_defaults(self, interaction: discord.Interaction) -> None:
-        defaults = {
-            "star_emoji": "⭐",
-            "threshold": 3,
-            "ignore_channels": [],
-            "allow_self_star": True,
-            "allow_bots": False,
-            "enabled": True,
-        }
-        self.data.update(defaults)
-        db = await self.get_db()
-        if db:
-            await db.update_starboard_config(self.guild.id, **defaults)
-        self.invalidate_cog_cache()
-        await self.update_view(interaction)
+        if self._is_updating:
+            await interaction.response.defer()
+            return
+        self._is_updating = True
+        try:
+            defaults = {
+                "star_emoji": "⭐",
+                "threshold": 3,
+                "ignore_channels": [],
+                "allow_self_star": True,
+                "allow_bots": False,
+                "enabled": True,
+            }
+            self.data.update(defaults)
+            db = await self.get_db()
+            if db:
+                await db.update_starboard_config(self.guild.id, **defaults)
+            self.invalidate_cog_cache()
+            await self.update_view(interaction)
+        finally:
+            self._is_updating = False
 
 
 async def setup(bot: commands.Bot) -> None:

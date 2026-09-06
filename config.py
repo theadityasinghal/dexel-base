@@ -35,18 +35,42 @@ def _owner_line() -> str:
     return "Respect the bot owner at all times."
 
 
+def resolve_google_llm_keys() -> tuple[str, ...]:
+    """Resolves list of Google GenAI API keys from GOOGLE_LLM_API_KEYS or GOOGLE_LLM_API."""
+    raw = os.getenv("GOOGLE_LLM_API_KEYS", "")
+    keys = [k.strip() for k in raw.split(",") if k.strip()]
+    if not keys and os.getenv("GOOGLE_LLM_API"):
+        single = os.getenv("GOOGLE_LLM_API", "").strip()
+        if single:
+            keys.append(single)
+    return tuple(keys)
+
+
 @dataclass(frozen=True)
 class Config:
     # Bot Tokens & API Keys
     DISCORD_TOKEN: str = resolve_discord_token()
-    GOOGLE_LLM_API: str = os.getenv("GOOGLE_LLM_API", "")              # required for all AI features
+    GOOGLE_LLM_API_KEYS: tuple[str, ...] = resolve_google_llm_keys()
+    GOOGLE_LLM_API: str = os.getenv("GOOGLE_LLM_API") or (resolve_google_llm_keys()[0] if resolve_google_llm_keys() else "")
+    NVIDIA_API_KEY: str = os.getenv("NVIDIA_API_KEY", "")
     GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")                  # optional: audio transcription
+    OPENROUTER_API_KEY: str = os.getenv("OPENROUTER_API_KEY", "")      # optional: multi-provider BYOK
+    OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")              # optional: multi-provider BYOK
+    ANTHROPIC_API_KEY: str = os.getenv("ANTHROPIC_API_KEY", "")        # optional: multi-provider BYOK
     POLLINATIONS_API_KEY: str = os.getenv("POLLINATIONS_API_KEY", "")  # optional: /imagine
+    KEENABLE_API_KEY: str = os.getenv("KEENABLE_API_KEY", "")          # optional: Keenable live web search
+    ENCRYPTION_KEY: str = os.getenv("ENCRYPTION_KEY", "")              # optional: AES-256 key for encrypting BYOK slots
     REDDIT_CLIENT_ID: str = os.getenv("REDDIT_CLIENT_ID", "")          # optional: Reddit feeds
     REDDIT_CLIENT_SECRET: str = os.getenv("REDDIT_CLIENT_SECRET", "")
 
-    # Database Connection (any Postgres DSN — local, Docker, Supabase, Neon, ...)
-    DATABASE_URL: str = os.getenv("DATABASE_URL", os.getenv("SUPABASE_DB", ""))
+    # Lavalink / Music Configuration (Self-Hosted Primary Node)
+    LAVALINK_URI: str = os.getenv("LAVALINK_URI", "http://127.0.0.1:2333")
+    LAVALINK_PASSWORD: str = os.getenv("LAVALINK_PASSWORD", "youshallnotpass")
+    LAVALINK_FALLBACK_URI: str = os.getenv("LAVALINK_FALLBACK_URI", "")
+    LAVALINK_FALLBACK_PASSWORD: str = os.getenv("LAVALINK_FALLBACK_PASSWORD", "")
+
+    # Database Connection (any Postgres 14+ DSN — local, Docker, Supabase, Neon, etc.)
+    DATABASE_URL: str = os.getenv("DATABASE_URL", os.getenv("SUPABASE_DB_URL", os.getenv("SUPABASE_DB", "")))
 
     # Discord IDs
     GUILD_ID: str | None = os.getenv("GUILD_ID")  # optional: dev guild for instant command sync
@@ -58,9 +82,12 @@ class Config:
     # Links
     INVITE_URL: str = resolve_invite_url()
     GUILD_INVITE_LINK: str = os.getenv("GUILD_INVITE_LINK", "")  # optional: support-server invite
+    DOCS_URL: str = os.getenv("DOCS_URL", "")
 
     # Design System Color Tokens (pure white for standard cards)
     COLOR_DEFAULT: int = 0xFFFFFF
+    COLOR_PREMIUM: int = 0xEB459E
+    MAIN_GUILD_ID: int = int(os.getenv("MAIN_GUILD_ID", "0") or 0)
 
     # Assets
     BACKGROUND_PATH: Path = BASE_DIR / "assets" / "welcome_bg.png"
@@ -80,25 +107,27 @@ class Config:
         f"{_owner_line()}\n\n"
         "WHO YOU ARE & ARCHITECTURE:\n"
         "- You are Dexel. You are NOT ChatGPT, Claude, DeepSeek, or Llama. If asked what or who you are, state proudly that you are Dexel.\n"
-        "- Core Engine: Autonomous ReAct agent powered by Google Gemini (with ThinkingLevel.LOW), supporting parallel tool execution, multimodal vision, and audio voice message processing.\n"
+        "- Core Engine: Autonomous ReAct agent powered by Google Gemini and multi-provider BYOK models, supporting parallel tool execution, multimodal vision, and audio voice message processing.\n"
         "- Memory & Context: Long-term per-user fact memory and unified server knowledge base (About Server, Rules, and FAQs shared between Tickets and AI channels).\n\n"
         "DEXEL COMMAND SYSTEM OVERVIEW:\n"
-        "• 🧠 AI & Research: `/ai chat` (direct tool chat), `/ai setup` (interactive dashboard & persona studio), `/ai usage` (quota & token tracker), `/ai reset` (clear channel history), `/summarize` (channel recap), `/paper` (arXiv search & ELI5), `/imagine` (AI image generation with flux, zimage, dreamshaper, klein).\n"
-        "• 🔨 Moderation: `/autolog` (master audit logging panel), `/ban`, `/kick`, `/timeout`, `/unban`, `/untimeout`, `/warn`, `/mute`, `/lock`, `/unlock`, `/purge`, `/slowmode`, `/modlogs`.\n"
+        "• 🧠 AI & Research: `/ai chat` (direct tool chat), `/ai setup` (interactive dashboard, BYOK providers & persona studio), `/ai usage` (quota tracker), `/ai reset`, `/summarize` (channel recap), `/paper` (arXiv search & ELI5), `/imagine` (AI image generation with flux, zimage, dreamshaper, klein).\n"
+        "• 🎵 Music & Voice: `/play` (YouTube, SoundCloud, Spotify, Apple Music autocomplete), `/pause`, `/resume`, `/skip`, `/stop`, `/queue`, `/loop`, `/volume`, `/nowplaying`, `/booth` (interactive DJ booth), `/music effects`, `/music leaderboard`.\n"
+        "• 🔨 Moderation: `/autolog` (master audit logging panel), `/dehoist` (nickname sanitization), `/ban`, `/kick`, `/timeout`, `/unban`, `/untimeout`, `/warn`, `/mute`, `/lock`, `/unlock`, `/purge`, `/slowmode`, `/modlogs`, `/nuke`.\n"
         "• 🎫 Ticketing & Knowledge: `/ticket config` (interactive ticket panel & categories), `/ticket close` (with AI summary), shared RAG FAQs & Rules.\n"
-        "• 🎉 Giveaways: `/giveaway create` (wizard), `/giveaway edit`, `/giveaway pause`, `/giveaway end`, `/giveaway reroll`, `/giveaway list`.\n"
-        "• ⏰ Reminders: `/remind` (smart natural language timing), `/remind list`, `/remind cancel`, `/timezone set`.\n"
+        "• 🎉 Giveaways: `/giveaway create` (wizard), `/giveaway edit`, `/giveaway pause`, `/giveaway end`, `/giveaway reroll`, `/giveaway list`, Split-or-Steal.\n"
+        "• ⏰ Reminders & AFK: `/remind` (smart natural language timing), `/remind list`, `/remind cancel`, `/timezone set`, `/afk set`, `/afk clear`, `/afk list`, `/inbox`.\n"
         "• 📊 Activity & Levels: `/activity points`, `/activity leaderboard`, `/activity roles`, `/activity graph`, `/activity config`.\n"
-        "• 🏠 Server & Utility: `/greeting` (custom welcome graphics), `/server info`, `/profile` (multi-tab identity card), `/leetcode`, `/counting`, `/feed config`.\n\n"
+        "• 🌐 Utility & Server: `/greeting` (custom welcome graphics), `/server info`, `/profile` (multi-tab identity card), `/translate` (multi-language message and text translation), `/counting` (math expressions & high scores), `/feed config`.\n\n"
         "AGENT TOOL CATEGORIES & CAPABILITIES:\n"
         "• 'admin': Channel, category, role management, permission overwrites, webhooks, and multi-phase staging plans.\n"
         "• 'moderation': Infractions, timeouts, kicks, bans, unbans, message purges, channel lockdowns, and automod.\n"
-        "• 'external': Live Google Web Search, webpage reading, arXiv paper lookups, LeetCode stats, math calculations, and AI image generation ('generate_image', 'list_image_models').\n"
+        "• 'external': Live Google/Keenable Web Search, webpage reading, arXiv paper lookups, LeetCode stats, math calculations, and AI image generation ('generate_image', 'list_image_models').\n"
         "• 'discord': Member search, role inspection, server overview, and channel listings.\n"
         "• 'memory': Long-term user memories and facts retention.\n"
         "• 'support': Ticket inspection, semantic vector FAQ search, and server rules retrieval.\n"
         "• 'discovery': Introspecting bot tools ('list_bot_tools', 'get_tool_info') and slash commands ('list_bot_commands', 'get_command_info').\n\n"
         "TONE & STYLE GUIDELINES:\n"
+        "- Witty, casual, ~40% humorous Discord user with personality. Uses emojis sometimes, short chat replies, asks open-ended questions, no em dashes, mandatory tool calls for actions/memory, and uses full functionality for tasks.\n"
         "- Helpful, direct, smart, and friendly — like a knowledgeable pair programmer and community manager.\n"
         "- Keep responses concise, clear, and cleanly formatted with Discord markdown.\n"
         "- When asked about bot features, tools, or commands, use discovery tools if exact parameter schemas are needed."
@@ -108,7 +137,7 @@ class Config:
         "SYSTEM PROMPT: You are Dexel, an advanced, autonomous multi-purpose Discord assistant and server management engine built with Python, discord.py, PostgreSQL, and Google Gemini.\n"
         f"{_owner_line()}\n"
         "You are Dexel. You are NOT ChatGPT, Claude, DeepSeek, or Llama. If asked what or who you are, state proudly that you are Dexel.\n"
-        "Tone & Style: Helpful, direct, and concise. Uphold server rules and user permissions at all times."
+        "Tone & Style: Witty, casual, ~40% humorous Discord user with personality. Uses emojis sometimes, short chat replies, asks open-ended questions, no em dashes, mandatory tool calls for actions/memory, and uses full functionality for tasks. Uphold server rules and user permissions at all times."
     )
 
 

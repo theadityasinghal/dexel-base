@@ -223,8 +223,17 @@ class TicketReasonModal(discord.ui.Modal, title="Open Support Ticket"):
 
         category = interaction.guild.get_channel(self.cfg["category_id"])
         if not isinstance(category, discord.CategoryChannel):
+            try:
+                category = await interaction.guild.fetch_channel(self.cfg["category_id"])
+            except (discord.NotFound, discord.Forbidden):
+                category = None
+            except discord.HTTPException:
+                category = None
+
+        if not isinstance(category, discord.CategoryChannel):
+            await self.bot.db_manager.update_ticket_config(interaction.guild.id, category_id=None)
             await interaction.followup.send(
-                "❌ The configured ticket category channel was not found. Please notify a server administrator.",
+                "❌ The configured ticket category channel was not found or inaccessible. Configuration cleared.",
                 ephemeral=True,
             )
             return
@@ -321,6 +330,17 @@ class TicketReasonModal(discord.ui.Modal, title="Open Support Ticket"):
                             await ticket_channel.send(chunk)
                 except Exception as e:
                     logger.error(f"Failed to generate opening ReAct AI response: {e}")
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        logger.error(f"Error in TicketReasonModal: {error}", exc_info=error)
+        try:
+            msg = "An error occurred while creating your support ticket. Please try again or contact an administrator."
+            if not interaction.response.is_done():
+                await interaction.response.send_message(msg, ephemeral=True)
+            else:
+                await interaction.followup.send(msg, ephemeral=True)
+        except Exception:
+            pass
 
 
 class TicketPanelView(ModernV2LayoutView):
@@ -552,6 +572,16 @@ class EmbedInfoModal(discord.ui.Modal, title="Ticket Welcome Embed Config"):
         await interaction.response.defer()
         await self.wizard.update_step(interaction)
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        logger.error(f"Error in EmbedInfoModal: {error}", exc_info=error)
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("An error occurred while saving embed details. Please try again.", ephemeral=True)
+            else:
+                await interaction.followup.send("An error occurred while saving embed details. Please try again.", ephemeral=True)
+        except Exception:
+            pass
+
 
 class TimeoutModal(discord.ui.Modal, title="Auto-Close Timeout Config"):
     timeout_str = discord.ui.TextInput(
@@ -579,6 +609,16 @@ class TimeoutModal(discord.ui.Modal, title="Auto-Close Timeout Config"):
         await interaction.response.defer()
         await self.wizard.update_step(interaction)
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        logger.error(f"Error in TimeoutModal: {error}", exc_info=error)
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("An error occurred while saving timeout settings. Please try again.", ephemeral=True)
+            else:
+                await interaction.followup.send("An error occurred while saving timeout settings. Please try again.", ephemeral=True)
+        except Exception:
+            pass
+
 
 class AIPromptModal(discord.ui.Modal, title="AI Pre-Info System Prompt"):
     system_prompt = discord.ui.TextInput(
@@ -598,6 +638,16 @@ class AIPromptModal(discord.ui.Modal, title="AI Pre-Info System Prompt"):
         self.wizard.data["ai_system_prompt"] = self.system_prompt.value.strip()
         await interaction.response.defer()
         await self.wizard.update_step(interaction)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        logger.error(f"Error in AIPromptModal: {error}", exc_info=error)
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("An error occurred while saving system prompt. Please try again.", ephemeral=True)
+            else:
+                await interaction.followup.send("An error occurred while saving system prompt. Please try again.", ephemeral=True)
+        except Exception:
+            pass
 
 
 class TicketSetupWizard(ModernV2LayoutView):
@@ -660,6 +710,8 @@ class TicketSetupWizard(ModernV2LayoutView):
         container.add_item(discord.ui.Separator(visible=True))
 
         row1 = discord.ui.ActionRow()
+        row2 = discord.ui.ActionRow()
+
         if self.step == 1:
             select = discord.ui.ChannelSelect(
                 channel_types=[discord.ChannelType.category],
@@ -722,12 +774,18 @@ class TicketSetupWizard(ModernV2LayoutView):
             save_btn.callback = self.on_save_click
             row1.add_item(save_btn)
 
-        if self.step > 1 and self.step != 4:
+        if self.step > 1:
             back_btn = discord.ui.Button(label="Back", style=discord.ButtonStyle.secondary)
             back_btn.callback = self.on_back_click
-            row1.add_item(back_btn)
+            # Steps with a full-width select menu (1, 2, 6, 7) must put buttons in row2
+            if self.step in (2, 6, 7):
+                row2.add_item(back_btn)
+            else:
+                row1.add_item(back_btn)
 
         container.add_item(row1)
+        if len(row2.children) > 0:
+            container.add_item(row2)
         container.add_item(discord.ui.TextDisplay(f"-# Step {min(self.step, 7)} of 7"))
         self.add_item(container)
 
@@ -878,6 +936,16 @@ class AddFAQModal(discord.ui.Modal, title="Add Server FAQ (RAG Knowledge Base)")
 
         await self.parent_view.refresh_and_update(interaction)
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        logger.error(f"Error in AddFAQModal: {error}", exc_info=error)
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("An error occurred while adding this FAQ entry. Please try again.", ephemeral=True)
+            else:
+                await interaction.followup.send("An error occurred while adding this FAQ entry. Please try again.", ephemeral=True)
+        except Exception:
+            pass
+
 
 class RemoveFAQSelect(discord.ui.Select):
     def __init__(self, faqs: List[Any], parent_view: "TicketFAQDashboardView") -> None:
@@ -937,12 +1005,22 @@ class TicketRulesModal(discord.ui.Modal, title="📜 Server Rules Configuration"
         else:
             await interaction.followup.send("✅ Server rules updated successfully (shared across Tickets and AI).", ephemeral=True)
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        logger.error(f"Error in TicketRulesModal: {error}", exc_info=error)
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("An error occurred while saving server rules. Please try again.", ephemeral=True)
+            else:
+                await interaction.followup.send("An error occurred while saving server rules. Please try again.", ephemeral=True)
+        except Exception:
+            pass
+
 
 class TicketFAQDashboardView(ModernV2LayoutView):
     """Components V2 view for managing server ticket FAQs & Rules (Knowledge Base)."""
 
     def __init__(self, bot: commands.Bot, user: discord.User, guild: discord.Guild) -> None:
-        super().__init__(timeout=300)
+        super().__init__(timeout=900.0)
         self.bot = bot
         self.user = user
         self.guild = guild
@@ -1054,7 +1132,7 @@ class TicketDashboardView(ModernV2LayoutView):
     """Components V2 Configuration Dashboard View shown when /ticket config is executed on an existing config."""
 
     def __init__(self, bot: commands.Bot, user: discord.User, guild: discord.Guild, cfg: Union[Any, dict]) -> None:
-        super().__init__(timeout=300)
+        super().__init__(timeout=900.0)
         self.bot = bot
         self.user = user
         self.guild = guild
@@ -1192,6 +1270,8 @@ class TicketDashboardView(ModernV2LayoutView):
         await interaction.edit_original_response(view=deleted_view)
 
 
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
+@app_commands.allowed_installs(guilds=True, users=False)
 class Tickets(commands.GroupCog, name="ticket", description="Ticket system commands"):
     """Multi-purpose Ticketing System Cog powered by autonomous ReAct Agentic AI."""
 
@@ -1342,11 +1422,21 @@ class Tickets(commands.GroupCog, name="ticket", description="Ticket system comma
             logger.info(f"Could not send DM summary to ticket creator {ticket['user_id']}")
 
         # Delivery 2: Log Channel
-        if cfg and cfg["log_channel_id"]:
+        if cfg and cfg.get("log_channel_id"):
             log_ch = channel.guild.get_channel(cfg["log_channel_id"])
+            if log_ch is None:
+                try:
+                    log_ch = await channel.guild.fetch_channel(cfg["log_channel_id"])
+                except (discord.NotFound, discord.Forbidden):
+                    await self.bot.db_manager.update_ticket_config(channel.guild.id, log_channel_id=None)
+                    log_ch = None
+                except discord.HTTPException:
+                    pass
             if isinstance(log_ch, discord.TextChannel):
                 try:
                     await log_ch.send(view=summary_view)
+                except (discord.NotFound, discord.Forbidden):
+                    await self.bot.db_manager.update_ticket_config(channel.guild.id, log_channel_id=None)
                 except discord.HTTPException as e:
                     logger.warning(f"Failed posting summary to log channel {cfg['log_channel_id']}: {e}")
 
@@ -1378,6 +1468,12 @@ class Tickets(commands.GroupCog, name="ticket", description="Ticket system comma
         cfg = await self.bot.db_manager.get_ticket_config(message.guild.id)
         if not cfg:
             return
+
+        bot_member = message.guild.me or message.guild.get_member(self.bot.user.id)
+        if bot_member:
+            perms = message.channel.permissions_for(bot_member)
+            if not (perms.view_channel and perms.send_messages and perms.embed_links):
+                return
 
         # Staff intervention check (only if message author is NOT the ticket creator)
         is_staff = False
@@ -1538,4 +1634,5 @@ async def setup(bot: commands.Bot) -> None:
 
     # Register persistent views for bot restarts
     bot.add_view(TicketPanelView(bot))
+    bot.add_view(TicketControlView(bot))
     bot.add_view(ClosedTicketView(bot))

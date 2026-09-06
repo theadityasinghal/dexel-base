@@ -39,8 +39,8 @@ this file covers **how not to break things**.
    field value ≤ 1024, footer ≤ 2048, `TextInput`/`SelectOption` labels ≤ 45/100.
    Truncate user-supplied content defensively.
 
-4. **All new DB tables must be added inside `DatabaseManager.create_tables()` in
-   `utils/db.py`** using `CREATE TABLE IF NOT EXISTS` (+ `CREATE INDEX IF NOT EXISTS`).
+4. **All new DB tables must be added inside `DatabaseSchema.create_tables()` in
+   `utils/db/schema.py`** using `CREATE TABLE IF NOT EXISTS` (+ `CREATE INDEX IF NOT EXISTS`).
    The bot self-migrates at startup; never rely on a manual SQL file being run.
 
 ## Codebase Conventions
@@ -50,8 +50,9 @@ Every rate limit, quota, feature cap, loop cadence, and agent budget belongs in
 `hyperparams.py` at the repo root. Never hardcode a number in a cog or utility.
 Import it as `import hyperparams` and reference the constant.
 
-### Database (`utils/db.py`)
+### Database (`utils/db/` package)
 - Plain SQL over `asyncpg`; works with **any** Postgres 14+ DSN (`config.DATABASE_URL`).
+- Modular architecture: `DatabaseManager` in `utils/db/manager.py` inherits from domain mixins in `utils/db/mixins/` (`ActivityMixin`, `AFKMixin`, `AIMixin`, `AutoLogMixin`, `CountingMixin`, `FeedsMixin`, `GiveawayMixin`, `ModerationMixin`, `RemindersMixin`, `StarboardMixin`, `TicketsMixin`).
 - Guild config pattern: `get_<name>_config(guild_id)` returns a **dict with defaults**
   when no row exists; `update_<name>_config(guild_id, **kwargs)` does an
   `INSERT ... ON CONFLICT (guild_id) DO UPDATE` upsert built dynamically.

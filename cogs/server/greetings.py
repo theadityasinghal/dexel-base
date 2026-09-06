@@ -1,7 +1,9 @@
 import asyncio
 from datetime import datetime, timezone, timedelta
+import logging
+import time
 import traceback
-from typing import Optional, Any, Dict
+from typing import Optional, Any, Dict, Tuple
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -13,6 +15,8 @@ from utils.image_generator import GreetingType, ImageGenerator
 from utils.invite_tracker import InviteTracker
 from utils.ui import COLOR_DEFAULT, create_v2_card_view, ModernV2LayoutView
 from cogs.server.greetings_ui import GreetingMainDashboardView
+
+logger = logging.getLogger("dexel.greetings")
 
 
 def format_time_duration(delta: timedelta) -> str:
@@ -118,6 +122,8 @@ def resolve_greeting_placeholders(
 
 def apply_placeholders(template: str, placeholders: Dict[str, str]) -> str:
     """Replace all {key} tokens in template string with their resolved values."""
+    if not template:
+        return ""
     text = template
     for key, val in placeholders.items():
         text = text.replace(f"{{{key}}}", str(val))
@@ -127,36 +133,81 @@ def apply_placeholders(template: str, placeholders: Dict[str, str]) -> str:
 class Greeting(commands.Cog):
     """Modular Join and Leave Greetings configuration and processing cog."""
 
+    CONFIG_CACHE_TTL: float = 60.0
+
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self.image_gen = ImageGenerator()
-        self.invite_tracker = InviteTracker()
+        self.invite_tracker: InviteTracker = getattr(bot, "invite_tracker", None) or InviteTracker()
+        self._config_cache: Dict[int, Tuple[Dict[str, Any], float]] = {}
+        self._background_tasks: set[asyncio.Task] = set()
+
+    def invalidate_config_cache(self, guild_id: int) -> None:
+        """Invalidate cached greetings configuration for a guild."""
+        self._config_cache.pop(guild_id, None)
+        try:
+            from utils.config_cache import ConfigCacheManager
+            ConfigCacheManager.invalidate_guild(self.bot, guild_id, "greetings")
+        except Exception:
+            pass
+
+    async def _get_config(self, guild_id: int) -> Optional[Dict[str, Any]]:
+        now = time.monotonic()
+        cached = self._config_cache.get(guild_id)
+        if cached and (now - cached[1]) < self.CONFIG_CACHE_TTL:
+            return cached[0]
+
+        db = await self._get_db()
+        if not db:
+            return None
+
+        try:
+            cfg = await db.get_greetings_config(guild_id)
+            self._config_cache[guild_id] = (cfg, now)
+            return cfg
+        except Exception as e:
+            logger.error("Failed to fetch greetings config for guild %s: %s", guild_id, e)
+            return None
 
     async def _get_db(self) -> Any:
+        if hasattr(self.bot, "get_db"):
+            return await self.bot.get_db()
         db = getattr(self.bot, "db_manager", None)
-        if not db and getattr(self.bot, "db_pool", None):
+        if not db and getattr(self.bot, "supabase_db", None):
             from utils.db import DatabaseManager
-            db = DatabaseManager(self.bot.db_pool)
+            db = DatabaseManager(self.bot.supabase_db)
         return db
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
         for guild in self.bot.guilds:
-            await self.invite_tracker.update_guild_cache(guild)
+            try:
+                await self.invite_tracker.update_guild_cache(guild)
+            except Exception as e:
+                logger.debug("Failed initial invite cache update for guild %s: %s", guild.id, e)
 
     @commands.Cog.listener()
     async def on_guild_join(self, guild: discord.Guild) -> None:
-        await self.invite_tracker.update_guild_cache(guild)
+        try:
+            await self.invite_tracker.update_guild_cache(guild)
+        except Exception as e:
+            logger.debug("Failed invite cache update on guild join %s: %s", guild.id, e)
 
     @commands.Cog.listener()
     async def on_invite_create(self, invite: discord.Invite) -> None:
         if invite.guild and isinstance(invite.guild, discord.Guild):
-            await self.invite_tracker.update_guild_cache(invite.guild)
+            try:
+                await self.invite_tracker.update_guild_cache(invite.guild)
+            except Exception as e:
+                logger.debug("Failed invite cache update on create for %s: %s", invite.guild.id, e)
 
     @commands.Cog.listener()
     async def on_invite_delete(self, invite: discord.Invite) -> None:
         if invite.guild and isinstance(invite.guild, discord.Guild):
-            await self.invite_tracker.update_guild_cache(invite.guild)
+            try:
+                await self.invite_tracker.update_guild_cache(invite.guild)
+            except Exception as e:
+                logger.debug("Failed invite cache update on delete for %s: %s", invite.guild.id, e)
 
     def _hex_to_color(self, hex_str: str, default: discord.Color) -> discord.Color:
         try:
@@ -185,12 +236,10 @@ class Greeting(commands.Cog):
             await interaction.followup.send(view=perm_view)
             return
 
-        db = await self._get_db()
-        if not db:
+        g_config = await self._get_config(interaction.guild.id)
+        if g_config is None:
             await interaction.followup.send("Database service unavailable.")
             return
-
-        g_config = await db.get_greetings_config(interaction.guild.id)
 
         # Open main dashboard overview
         dashboard = GreetingMainDashboardView(self.bot, interaction.user.id, interaction.guild, g_config)
@@ -198,28 +247,35 @@ class Greeting(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member) -> None:
-        db = await self._get_db()
-        if not db:
+        g_config = await self._get_config(member.guild.id)
+        if not g_config:
             return
 
-        g_config = await db.get_greetings_config(member.guild.id)
         join_channel_id = g_config.get("join_channel_id")
         
-        # Apply Auto-Roles immediately if configured
+        # Apply Auto-Roles immediately if configured with hierarchy and permission guards
         auto_roles = g_config.get("auto_roles", [])
-        if auto_roles:
-            roles_to_add = [member.guild.get_role(rid) for rid in auto_roles if member.guild.get_role(rid)]
+        if auto_roles and member.guild.me and member.guild.me.guild_permissions.manage_roles:
+            bot_top_role = member.guild.me.top_role
+            roles_to_add = [
+                r for rid in auto_roles
+                if (r := member.guild.get_role(rid)) and r < bot_top_role and not r.managed
+            ]
             if roles_to_add:
                 try:
                     await member.add_roles(*roles_to_add, reason="Dexel Greetings Immediate Auto-Role")
-                except Exception:
-                    pass
+                except discord.Forbidden:
+                    logger.warning("Missing permissions to assign immediate auto-roles in guild %s (%s)", member.guild.name, member.guild.id)
+                except Exception as e:
+                    logger.error("Unexpected error assigning auto-roles in guild %s: %s", member.guild.id, e, exc_info=True)
 
         # Schedule Delayed Auto-Roles if configured
         delayed_roles = g_config.get("delayed_auto_roles", [])
         delay_sec = g_config.get("delayed_role_delay_sec", 0)
         if delayed_roles and delay_sec > 0:
-            asyncio.create_task(self._apply_delayed_roles(member, delayed_roles, delay_sec))
+            task = asyncio.create_task(self._apply_delayed_roles(member.guild.id, member.id, delayed_roles, delay_sec))
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
 
         if not join_channel_id:
             return
@@ -228,8 +284,29 @@ class Greeting(commands.Cog):
         if channel is None:
             try:
                 channel = await member.guild.fetch_channel(join_channel_id)
-            except (discord.NotFound, discord.HTTPException):
+            except (discord.NotFound, discord.Forbidden):
+                logger.info(f"[Greetings] Join channel {join_channel_id} in guild {member.guild.id} deleted/inaccessible (404/403). Clearing.")
+                self.invalidate_config_cache(member.guild.id)
+                db = await self._get_db()
+                if db:
+                    await db.update_greetings_config(member.guild.id, join_channel_id=None)
                 return
+            except discord.HTTPException:
+                return
+
+        if not isinstance(channel, discord.abc.Messageable):
+            return
+
+        perms = channel.permissions_for(member.guild.me)
+        if not (perms.send_messages and perms.view_channel):
+            logger.info(f"[Greetings] Missing send/view permissions in join channel {join_channel_id} in guild {member.guild.id}. Clearing.")
+            self.invalidate_config_cache(member.guild.id)
+            db = await self._get_db()
+            if db:
+                await db.update_greetings_config(member.guild.id, join_channel_id=None)
+            return
+
+        db = await self._get_db()
 
         # Inviter resolution
         inviter_user, inviter_invites = await self.invite_tracker.resolve_inviter(member, db)
@@ -242,7 +319,7 @@ class Greeting(commands.Cog):
             inviter_invites=inviter_invites,
         )
 
-        # Build Message Text
+        # Build Message Text with defensive truncation
         msg_template = g_config.get("join_message") or config.DEFAULT_JOIN_MESSAGE
         msg_text = apply_placeholders(msg_template, placeholders)
 
@@ -257,74 +334,105 @@ class Greeting(commands.Cog):
                 timeout=5.0,
             )
             file = discord.File(buf, filename="welcome.png")
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug("Failed to generate join greeting card for %s: %s", member.id, e)
 
         # Ping Mode & Formatting
         ping_mode = g_config.get("join_ping_mode", "outside")
         join_format = g_config.get("join_format", "basic")
 
+        allowed_mentions = discord.AllowedMentions.none() if ping_mode == "none" else discord.AllowedMentions(users=True, roles=False, everyone=False)
+
         sent_msg: Optional[discord.Message] = None
 
-        if join_format == "embed":
-            embed_desc = msg_text
-            content_str = member.mention if ping_mode == "outside" else None
+        try:
+            if join_format == "embed":
+                embed_desc = msg_text[:4096]
+                content_str = member.mention if ping_mode == "outside" else None
 
-            if ping_mode == "inside" and member.mention not in embed_desc:
-                embed_desc = f"{member.mention}\n\n{embed_desc}"
+                if ping_mode == "inside" and member.mention not in embed_desc:
+                    embed_desc = f"{member.mention}\n\n{embed_desc}"[:4096]
 
-            embed = discord.Embed(
-                title=f"Welcome to {member.guild.name}!",
-                description=embed_desc,
-                color=accent_color,
-            )
-            if file:
-                embed.set_image(url="attachment://welcome.png")
-            embed.set_footer(text=f"{member.guild.name} • {placeholders['member_count_ordinal']} Member")
-
-            if isinstance(channel, (discord.TextChannel, discord.Thread)):
+                embed = discord.Embed(
+                    title=f"Welcome to {member.guild.name[:200]}!",
+                    description=embed_desc,
+                    color=accent_color,
+                )
                 if file:
-                    sent_msg = await channel.send(content=content_str, embed=embed, file=file)
-                else:
-                    sent_msg = await channel.send(content=content_str, embed=embed)
-        else:
-            # Basic text message format
-            content_prefix = f"{member.mention} " if ping_mode == "outside" else ""
-            final_content = f"{content_prefix}{msg_text}"
-            if isinstance(channel, (discord.TextChannel, discord.Thread)):
+                    embed.set_image(url="attachment://welcome.png")
+                embed.set_footer(text=f"{member.guild.name[:100]} • {placeholders['member_count_ordinal']} Member")
+
                 if file:
-                    sent_msg = await channel.send(content=final_content, file=file)
+                    sent_msg = await channel.send(content=content_str, embed=embed, file=file, allowed_mentions=allowed_mentions)
                 else:
-                    sent_msg = await channel.send(content=final_content)
+                    sent_msg = await channel.send(content=content_str, embed=embed, allowed_mentions=allowed_mentions)
+            else:
+                # Basic text message format
+                content_prefix = (
+                    f"{member.mention} "
+                    if ping_mode == "outside" and not (
+                        msg_text.startswith(member.mention)
+                        or msg_text.startswith(f"<@{member.id}>")
+                        or msg_text.startswith(f"<@!{member.id}>")
+                    )
+                    else ""
+                )
+                final_content = f"{content_prefix}{msg_text}"[:2000]
+                if file:
+                    sent_msg = await channel.send(content=final_content, file=file, allowed_mentions=allowed_mentions)
+                else:
+                    sent_msg = await channel.send(content=final_content, allowed_mentions=allowed_mentions)
+        except (discord.NotFound, discord.Forbidden) as e:
+            logger.warning("Failed to send welcome greeting in guild %s channel %s (404/403: %s). Clearing join channel.", member.guild.id, join_channel_id, e)
+            self.invalidate_config_cache(member.guild.id)
+            if db:
+                await db.update_greetings_config(member.guild.id, join_channel_id=None)
+        except discord.HTTPException as e:
+            logger.warning("Failed to send welcome greeting in guild %s channel %s: %s", member.guild.id, join_channel_id, e)
 
         # Auto-deletion handling
         auto_delete_sec = g_config.get("join_auto_delete_sec", 0)
         if sent_msg and auto_delete_sec > 0:
-            asyncio.create_task(self._auto_delete_message(sent_msg, auto_delete_sec))
+            task = asyncio.create_task(self._auto_delete_message(sent_msg, auto_delete_sec))
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
 
-    async def _apply_delayed_roles(self, member: discord.Member, role_ids: list, delay_sec: int) -> None:
+    async def _apply_delayed_roles(self, guild_id: int, member_id: int, role_ids: list, delay_sec: int) -> None:
         await asyncio.sleep(delay_sec)
         try:
-            roles = [member.guild.get_role(rid) for rid in role_ids if member.guild.get_role(rid)]
+            guild = self.bot.get_guild(guild_id)
+            if not guild or not guild.me or not guild.me.guild_permissions.manage_roles:
+                return
+            member = guild.get_member(member_id)
+            if not member:
+                return
+            bot_top_role = guild.me.top_role
+            roles = [
+                r for rid in role_ids
+                if (r := guild.get_role(rid)) and r < bot_top_role and not r.managed
+            ]
             if roles:
                 await member.add_roles(*roles, reason=f"Dexel Greetings Delayed Auto-Role ({delay_sec}s)")
-        except Exception:
-            pass
+        except discord.Forbidden:
+            logger.warning("Missing permissions to assign delayed auto-roles in guild %s", guild_id)
+        except Exception as e:
+            logger.error("Error assigning delayed auto-roles in guild %s: %s", guild_id, e, exc_info=True)
 
     async def _auto_delete_message(self, message: discord.Message, delay_sec: int) -> None:
         await asyncio.sleep(delay_sec)
         try:
             await message.delete()
-        except Exception:
+        except (discord.NotFound, discord.Forbidden):
             pass
+        except Exception as e:
+            logger.debug("Error auto-deleting greeting message: %s", e)
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member) -> None:
-        db = await self._get_db()
-        if not db:
+        g_config = await self._get_config(member.guild.id)
+        if not g_config:
             return
 
-        g_config = await db.get_greetings_config(member.guild.id)
         leave_channel_id = g_config.get("leave_channel_id")
         if not leave_channel_id:
             return
@@ -333,8 +441,29 @@ class Greeting(commands.Cog):
         if channel is None:
             try:
                 channel = await member.guild.fetch_channel(leave_channel_id)
-            except (discord.NotFound, discord.HTTPException):
+            except (discord.NotFound, discord.Forbidden):
+                logger.info(f"[Greetings] Leave channel {leave_channel_id} in guild {member.guild.id} deleted/inaccessible (404/403). Clearing.")
+                self.invalidate_config_cache(member.guild.id)
+                db = await self._get_db()
+                if db:
+                    await db.update_greetings_config(member.guild.id, leave_channel_id=None)
                 return
+            except discord.HTTPException:
+                return
+
+        if not isinstance(channel, discord.abc.Messageable):
+            return
+
+        perms = channel.permissions_for(member.guild.me)
+        if not (perms.send_messages and perms.view_channel):
+            logger.info(f"[Greetings] Missing send/view permissions in leave channel {leave_channel_id} in guild {member.guild.id}. Clearing.")
+            self.invalidate_config_cache(member.guild.id)
+            db = await self._get_db()
+            if db:
+                await db.update_greetings_config(member.guild.id, leave_channel_id=None)
+            return
+
+        db = await self._get_db()
 
         # Resolve dynamic placeholders
         placeholders = resolve_greeting_placeholders(member=member, guild=member.guild)
@@ -352,32 +481,56 @@ class Greeting(commands.Cog):
                 timeout=5.0,
             )
             file = discord.File(buf, filename="left.png")
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug("Failed to generate leave greeting card for %s: %s", member.id, e)
 
         leave_format = g_config.get("leave_format", "basic")
+        leave_ping_mode = g_config.get("leave_ping_mode", "none")
+        allowed_mentions = discord.AllowedMentions.none() if leave_ping_mode == "none" else discord.AllowedMentions(users=True, roles=False, everyone=False)
 
-        if leave_format == "embed":
-            embed = discord.Embed(
-                title=f"Goodbye from {member.guild.name}",
-                description=msg_text,
-                color=accent_color,
-            )
-            if file:
-                embed.set_image(url="attachment://left.png")
-            embed.set_footer(text=f"{member.guild.name} • Member #{placeholders['member_count']}")
+        try:
+            if leave_format == "embed":
+                embed_desc = msg_text[:4096]
+                content_str = member.mention if leave_ping_mode == "outside" else None
 
-            if isinstance(channel, (discord.TextChannel, discord.Thread)):
+                if leave_ping_mode == "inside" and member.mention not in embed_desc:
+                    embed_desc = f"{member.mention}\n\n{embed_desc}"[:4096]
+
+                embed = discord.Embed(
+                    title=f"Goodbye from {member.guild.name[:200]}",
+                    description=embed_desc,
+                    color=accent_color,
+                )
                 if file:
-                    await channel.send(embed=embed, file=file)
-                else:
-                    await channel.send(embed=embed)
-        else:
-            if isinstance(channel, (discord.TextChannel, discord.Thread)):
+                    embed.set_image(url="attachment://left.png")
+                embed.set_footer(text=f"{member.guild.name[:100]} • Member #{placeholders['member_count']}")
+
                 if file:
-                    await channel.send(content=msg_text, file=file)
+                    await channel.send(content=content_str, embed=embed, file=file, allowed_mentions=allowed_mentions)
                 else:
-                    await channel.send(content=msg_text)
+                    await channel.send(content=content_str, embed=embed, allowed_mentions=allowed_mentions)
+            else:
+                content_prefix = (
+                    f"{member.mention} "
+                    if leave_ping_mode == "outside" and not (
+                        msg_text.startswith(member.mention)
+                        or msg_text.startswith(f"<@{member.id}>")
+                        or msg_text.startswith(f"<@!{member.id}>")
+                    )
+                    else ""
+                )
+                final_content = f"{content_prefix}{msg_text}"[:2000]
+                if file:
+                    await channel.send(content=final_content, file=file, allowed_mentions=allowed_mentions)
+                else:
+                    await channel.send(content=final_content, allowed_mentions=allowed_mentions)
+        except (discord.NotFound, discord.Forbidden) as e:
+            logger.warning("Failed to send goodbye greeting in guild %s channel %s (404/403: %s). Clearing leave channel.", member.guild.id, leave_channel_id, e)
+            self.invalidate_config_cache(member.guild.id)
+            if db:
+                await db.update_greetings_config(member.guild.id, leave_channel_id=None)
+        except discord.HTTPException as e:
+            logger.warning("Failed to send goodbye greeting in guild %s channel %s: %s", member.guild.id, leave_channel_id, e)
 
 
 async def setup(bot: commands.Bot) -> None:

@@ -1,13 +1,47 @@
+import asyncio
 from typing import Dict, Tuple, List, Optional, Any, Callable
-import os
+import logging
 import discord
+from discord import app_commands
 from config import config
 
 EMOJI_REPLY = "<:reply:1538269187502505984>"
 EMOJI_REPLYCONT = "<:replycont:1538269142266806312>"
+EMOJI_GIFT = "<a:Gift:1543937334876184708>"
 
-# Brand Design Tokens — Pure White (0xFFFFFF) for all cards
+# Brand Design Tokens
+# User Preference: Pure White (0xFFFFFF) for all standard cards, Vibrant Pink (0xEB459E) for Premium
 COLOR_DEFAULT = discord.Color(config.COLOR_DEFAULT)
+COLOR_PREMIUM = discord.Color(config.COLOR_PREMIUM)
+
+# Curated vibrant, flashy accent colors for giveaways
+GIVEAWAY_COLORS: List[int] = [
+    0x5865F2,  # Blurple
+    0xEB459E,  # Hot Pink
+    0x57F287,  # Emerald Green
+    0xFEE75C,  # Golden Yellow
+    0xED4245,  # Coral Red
+    0xE67E22,  # Flame Orange
+    0x9B59B6,  # Royal Purple
+    0x1ABC9C,  # Cyber Teal
+    0x3498DB,  # Sky Blue
+    0xE91E63,  # Neon Rose
+    0x00D2D3,  # Electric Cyan
+    0xF368E0,  # Magenta Lilac
+    0xF39C12,  # Warm Amber
+    0x2ECC71,  # Vivid Mint
+]
+
+
+def get_random_giveaway_color(seed: Optional[int] = None) -> discord.Color:
+    """Returns a vibrant, flashy accent color for giveaways (optionally seeded by giveaway ID)."""
+    import random
+    if seed is not None:
+        val = random.Random(seed).choice(GIVEAWAY_COLORS)
+    else:
+        val = random.choice(GIVEAWAY_COLORS)
+    return discord.Color(val)
+
 
 
 def format_tree(title: Optional[str], items: List[str], bold_title: bool = True) -> str:
@@ -36,13 +70,15 @@ def create_card(
     thumbnail_url: Optional[str] = None,
     image_url: Optional[str] = None,
     color: Optional[discord.Color] = None,
+    is_premium: bool = False,
     include_divider: bool = False,
 ) -> discord.Embed:
     """
     Standardized Dexel Card Embed Builder.
-    Enforces clean typography, minimalist micro-copy, and subtle horizontal dividers (---).
+    Enforces clean typography, minimalist micro-copy, subtle horizontal dividers (---),
+    and strict color discipline (Pure White for standard, Pink for Premium).
     """
-    card_color = color or COLOR_DEFAULT
+    card_color = COLOR_PREMIUM if is_premium else (color or COLOR_DEFAULT)
 
     # Build description with modern hierarchy
     desc_parts = []
@@ -76,15 +112,81 @@ def create_card(
     return embed
 
 
+def sanitize_embeds_for_send(
+    embeds: Optional[List[discord.Embed]],
+    max_total_chars: int = 5500,
+    max_embeds: int = 10,
+) -> List[discord.Embed]:
+    """
+    Sanitizes a list of Discord Embed objects before sending, guaranteeing that:
+    1. The number of embeds does not exceed max_embeds (Discord limit: 10).
+    2. Each embed conforms to Discord field and string limits (<= 25 fields, title <= 256, desc <= 4096, field values <= 1024, etc.).
+    3. Aggregate character length across all embeds strictly does not exceed max_total_chars (Discord limit: 6000).
+    """
+    if not embeds:
+        return []
+
+    valid_embeds: List[discord.Embed] = []
+    current_total_chars = 0
+
+    for emb in embeds[:max_embeds]:
+        if not isinstance(emb, discord.Embed):
+            continue
+
+        # Clamp individual string properties
+        if emb.title and len(emb.title) > 256:
+            emb.title = emb.title[:253] + "..."
+        if emb.description and len(emb.description) > 4000:
+            emb.description = emb.description[:3950] + "\n• *(truncated)*"
+        if emb.footer and emb.footer.text and len(emb.footer.text) > 2000:
+            emb.set_footer(text=emb.footer.text[:1997] + "...", icon_url=emb.footer.icon_url)
+        if emb.author and emb.author.name and len(emb.author.name) > 256:
+            emb.set_author(name=emb.author.name[:253] + "...", url=emb.author.url, icon_url=emb.author.icon_url)
+
+        # Truncate fields if > 25
+        if len(emb.fields) > 25:
+            trimmed_fields = emb.fields[:24]
+            emb.clear_fields()
+            for f in trimmed_fields:
+                emb.add_field(name=f.name[:250], value=f.value[:1000], inline=f.inline)
+            emb.add_field(name="Additional Fields", value="• *(additional fields truncated)*", inline=False)
+        else:
+            fields_copy = list(emb.fields)
+            emb.clear_fields()
+            for f in fields_copy:
+                emb.add_field(name=f.name[:250], value=f.value[:1000], inline=f.inline)
+
+        emb_len = len(emb)
+
+        # Check aggregate character budget
+        if current_total_chars + emb_len > max_total_chars:
+            remaining_budget = max_total_chars - current_total_chars
+            if remaining_budget > 300 and len(valid_embeds) == 0:
+                # If this is the only embed and it's too large, trim fields / description so it fits
+                if emb.fields:
+                    emb.clear_fields()
+                    emb.description = (emb.description or "")[:remaining_budget - 100] + "\n*(truncated)*"
+                else:
+                    emb.description = (emb.description or "")[:remaining_budget - 100] + "\n*(truncated)*"
+                valid_embeds.append(emb)
+            break
+
+        valid_embeds.append(emb)
+        current_total_chars += emb_len
+
+    return valid_embeds
+
+
 # =====================================================================
 # DISCORD COMPONENTS V2 (LayoutView, Container, Section, Separator)
 # =====================================================================
 
 class ModernContainer(discord.ui.Container if hasattr(discord.ui, "Container") else object):
-    """Native Components V2 Container with the standard white accent styling."""
-    def __init__(self, *children, accent_color: Optional[discord.Color] = None, **kwargs):
+    """Native Components V2 Container with pure white/pink accent styling."""
+    def __init__(self, *children, is_premium: bool = False, accent_color: Optional[discord.Color] = None, **kwargs):
+        color = COLOR_PREMIUM if is_premium else (accent_color or COLOR_DEFAULT)
         if hasattr(discord.ui, "Container"):
-            super().__init__(*children, accent_color=accent_color or COLOR_DEFAULT, **kwargs)
+            super().__init__(*children, accent_color=color, **kwargs)
 
 
 def create_v2_card_container(
@@ -94,6 +196,7 @@ def create_v2_card_container(
     fields: Optional[List[Any]] = None,
     footer: Optional[str] = None,
     thumbnail_url: Optional[str] = None,
+    is_premium: bool = False,
     include_divider: bool = True,
     accent_color: Optional[discord.Color] = None,
 ) -> Optional[Any]:
@@ -143,16 +246,78 @@ def create_v2_card_container(
             items.append(discord.ui.Separator(visible=False))
         items.append(discord.ui.TextDisplay(f"-# {footer}"))
 
-    return discord.ui.Container(*items, accent_color=accent_color or COLOR_DEFAULT)
+    color = COLOR_PREMIUM if is_premium else (accent_color or COLOR_DEFAULT)
+    return discord.ui.Container(*items, accent_color=color)
 
 
 class ModernV2LayoutView(discord.ui.LayoutView if hasattr(discord.ui, "LayoutView") else discord.ui.View):
     """
     Components V2 Top-Level LayoutView for modern card interfaces.
     Gracefully wraps Container, Section, and ActionRow components.
+    Includes centralized error handling, message reference tracking, and graceful timeout cleanup.
     """
     def __init__(self, timeout: Optional[float] = 180.0):
         super().__init__(timeout=timeout)
+        self.message: Optional[discord.Message] = None
+
+    def walk_components(self):
+        """Recursively yields all components in this view (including nested children inside Containers and ActionRows)."""
+        if hasattr(self, "walk_children"):
+            yield from self.walk_children()
+            return
+
+        def _walk(items):
+            for item in items:
+                yield item
+                if hasattr(item, "children") and isinstance(item.children, (list, tuple)):
+                    yield from _walk(item.children)
+                elif hasattr(item, "accessory") and item.accessory:
+                    yield item.accessory
+
+        yield from _walk(self.children)
+
+    def disable_all_items(self, include_links: bool = False) -> None:
+        """Safely disables all interactive components (buttons, selects, etc.)."""
+        for item in self.walk_components():
+            if hasattr(item, "disabled"):
+                if not include_links and getattr(item, "style", None) == discord.ButtonStyle.link:
+                    continue
+                item.disabled = True
+
+    async def on_timeout(self) -> None:
+        """Safely disable all interactive buttons and selects upon view expiration."""
+        try:
+            self.disable_all_items()
+            if self.message:
+                await self.message.edit(view=self)
+        except Exception:
+            pass
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: Any) -> None:
+        """Centralized UI exception handling and telemetry dispatch."""
+        logger = logging.getLogger("dexel.ui")
+        logger.exception(f"Unhandled UI exception in {self.__class__.__name__} (item={item}): {error}", exc_info=error)
+
+        client = getattr(interaction, "client", None)
+        error_logger = getattr(client, "error_logger", None)
+        if error_logger:
+            try:
+                await error_logger.log_error(error, interaction=interaction, context=f"UI View: {self.__class__.__name__}")
+            except Exception:
+                pass
+
+        err_view = create_v2_card_view(
+            title="Interaction Error",
+            description="An unexpected error occurred while processing this action. Please try again.",
+            accent_color=COLOR_DEFAULT,
+        )
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message(view=err_view, ephemeral=True)
+            else:
+                await interaction.followup.send(view=err_view, ephemeral=True)
+        except Exception:
+            pass
 
 
 def create_v2_card_view(
@@ -162,6 +327,7 @@ def create_v2_card_view(
     fields: Optional[List[Any]] = None,
     footer: Optional[str] = None,
     thumbnail_url: Optional[str] = None,
+    is_premium: bool = False,
     include_divider: bool = True,
     accent_color: Optional[discord.Color] = None,
     items: Optional[List[Any]] = None,
@@ -178,6 +344,7 @@ def create_v2_card_view(
         fields=fields,
         footer=footer,
         thumbnail_url=thumbnail_url,
+        is_premium=is_premium,
         include_divider=include_divider,
         accent_color=accent_color,
     )
@@ -193,17 +360,17 @@ create_card_view = create_v2_card_view
 
 
 class Secrecy:
-    """Helper to check owner and main guild IDs (both env-optional; checks are no-ops when unset)."""
+    """Helper to check owner and main guild IDs."""
 
     def __init__(self):
         self.owner_id = config.OWNER_ID
-        self.main_guild_id = int(os.getenv("MAIN_GUILD_ID", "0") or 0)
+        self.main_guild_id = config.MAIN_GUILD_ID
 
     def usercheck(self, member: discord.User | discord.Member) -> bool:
-        return bool(self.owner_id) and member.id == self.owner_id
+        return member.id == self.owner_id
 
     def guildcheck(self, guild: discord.Guild) -> bool:
-        return bool(self.main_guild_id) and guild.id == self.main_guild_id
+        return guild.id == self.main_guild_id
 
 
 class MenuSelect(discord.ui.Select):
@@ -267,19 +434,6 @@ class ServerInstallationPromptView(ModernV2LayoutView):
         self.add_item(container)
 
 
-class AgentQuickActionView(ModernV2LayoutView):
-    """Components V2 Interactive view attached to Dexel AI responses."""
-
-    def __init__(self, author_id: int, timeout: float = 120.0):
-        super().__init__(timeout=timeout)
-        self.author_id = author_id
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.author_id:
-            await interaction.response.send_message("This interactive action is only available to the original caller.", ephemeral=True)
-            return False
-        return True
-
 
 class QuickStartGuideView(ModernV2LayoutView):
     """Components V2 Ephemeral quick-start guide providing immediate 1-click feature exploration."""
@@ -319,10 +473,10 @@ class QuickStartGuideView(ModernV2LayoutView):
 
     async def ai_setup(self, interaction: discord.Interaction) -> None:
         view = create_v2_card_view(
-            title="🧠 AI Assistant & Persona Studio",
-            subtitle="Configure dedicated AI channels and custom assistant personas.",
+            title="🧠 AI Assistant & Control Center",
+            subtitle="Configure dedicated AI channels, BYOK provider slots, and server settings.",
             description=(
-                f"{EMOJI_REPLYCONT} `/ai setup` — Interactive dashboard to set up an AI channel\n"
+                f"{EMOJI_REPLYCONT} `/ai config` — Interactive dashboard to set up an AI channel\n"
                 f"{EMOJI_REPLYCONT} `/ai chat <prompt>` — Direct intelligent tool chat\n"
                 f"{EMOJI_REPLY} `/summarize` — Catch up on missed conversations with structured takeaways"
             ),
@@ -389,6 +543,8 @@ class ModernWelcomeView(ModernV2LayoutView):
         btn_start.callback = self.get_started
         row.add_item(btn_start)
 
+        if hasattr(config, "DOCS_URL") and config.DOCS_URL:
+            row.add_item(discord.ui.Button(label="Documentation", style=discord.ButtonStyle.link, url=config.DOCS_URL))
         if config.GUILD_INVITE_LINK:
             row.add_item(discord.ui.Button(label="Support Server", style=discord.ButtonStyle.link, url=config.GUILD_INVITE_LINK))
 
@@ -549,3 +705,5 @@ class ConfirmationView(ModernV2LayoutView):
             await interaction.response.send_message("You cannot confirm or cancel this action.", ephemeral=True)
             return False
         return True
+
+

@@ -8,6 +8,7 @@ from utils.image_generator import ImageGenerator
 from utils.ui import (
     COLOR_DEFAULT,
     ModernV2LayoutView,
+    create_card,
     create_v2_card_view,
     create_v2_card_container,
     EMOJI_REPLY,
@@ -33,29 +34,63 @@ class GreetingsConfigModal(discord.ui.Modal):
 
     async def on_submit(self, interaction: discord.Interaction):
         val = self.input_field.value.strip()
+
+        # Validate hex color inputs
+        if self.field_key.endswith("_accent_color"):
+            clean = val.lstrip("#")
+            if len(clean) != 6 or not all(c in "0123456789abcdefABCDEF" for c in clean):
+                val = "#5865F2" if "join" in self.field_key else "#ED4245"
+            else:
+                val = f"#{clean.upper()}"
+
         self.parent_view.data[self.field_key] = val
         
         db = await self.parent_view.get_db()
         if db:
             await db.update_greetings_config(self.parent_view.guild.id, **{self.field_key: val})
+            self.parent_view.invalidate_cache()
 
         await self.parent_view.update_view(interaction)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        import logging
+        logging.getLogger("dexel.greetings").error(f"Error in GreetingsConfigModal: {error}", exc_info=error)
+        try:
+            err_view = create_v2_card_view(
+                title="Configuration Error",
+                description="An error occurred while saving your greetings configuration. Please try again.",
+                accent_color=COLOR_DEFAULT,
+            )
+            if not interaction.response.is_done():
+                await interaction.response.send_message(view=err_view, ephemeral=True)
+            else:
+                await interaction.followup.send(view=err_view, ephemeral=True)
+        except Exception:
+            pass
 
 
 # --- Base Configuration View ---
 class BaseGreetingsView(ModernV2LayoutView):
     def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild, data: Dict[str, Any]):
-        super().__init__(timeout=300)
+        super().__init__(timeout=600.0)
         self.bot = bot
         self.author_id = author_id
         self.guild = guild
         self.data = dict(data)
 
+    def invalidate_cache(self) -> None:
+        """Invalidate the Greeting cog's in-memory TTL config cache."""
+        cog = self.bot.get_cog("Greeting")
+        if cog and hasattr(cog, "invalidate_config_cache"):
+            cog.invalidate_config_cache(self.guild.id)
+
     async def get_db(self) -> Any:
+        if hasattr(self.bot, "get_db"):
+            return await self.bot.get_db()
         db = getattr(self.bot, "db_manager", None)
-        if not db and getattr(self.bot, "db_pool", None):
+        if not db and getattr(self.bot, "supabase_db", None):
             from utils.db import DatabaseManager
-            db = DatabaseManager(self.bot.db_pool)
+            db = DatabaseManager(self.bot.supabase_db)
         return db
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -79,9 +114,26 @@ class BaseGreetingsView(ModernV2LayoutView):
         self.build_components()
 
         if interaction.response.is_done():
-            await interaction.message.edit(view=self)
+            if getattr(interaction, "message", None):
+                await interaction.message.edit(view=self)
+            else:
+                await interaction.edit_original_response(view=self)
         else:
             await interaction.response.edit_message(view=self)
+
+    async def on_timeout(self) -> None:
+        """Disable buttons/selects when the dashboard view expires."""
+        for item in self.children:
+            if hasattr(item, "disabled"):
+                item.disabled = True
+            elif isinstance(item, discord.ui.Container):
+                for sub_item in item.children:
+                    if hasattr(sub_item, "disabled"):
+                        sub_item.disabled = True
+                    elif isinstance(sub_item, discord.ui.ActionRow):
+                        for comp in sub_item.children:
+                            if hasattr(comp, "disabled"):
+                                comp.disabled = True
 
     def build_components(self):
         pass
@@ -176,7 +228,7 @@ class JoinConfigView(BaseGreetingsView):
         container = discord.ui.Container(accent_color=COLOR_DEFAULT)
 
         join_ch = f"<#{self.data['join_channel_id']}>" if self.data.get('join_channel_id') else "*Disabled*"
-        join_msg = self.data.get('join_message') or "Welcome {mention} to {server}!"
+        join_msg = self.data.get('join_message') or config.DEFAULT_JOIN_MESSAGE
 
         header_text = (
             f"### 📥 Join (Welcome) Configuration — {self.guild.name}\n"
@@ -279,6 +331,7 @@ class JoinConfigView(BaseGreetingsView):
         db = await self.get_db()
         if db:
             await db.update_greetings_config(self.guild.id, join_channel_id=ch_id)
+            self.invalidate_cache()
         await self.update_view(interaction)
 
     async def _on_auto_roles_selected(self, interaction: discord.Interaction):
@@ -287,12 +340,14 @@ class JoinConfigView(BaseGreetingsView):
         db = await self.get_db()
         if db:
             await db.update_greetings_config(self.guild.id, auto_roles=roles)
+            self.invalidate_cache()
         await self.update_view(interaction)
 
     async def _disable_join_greetings(self, interaction: discord.Interaction):
         db = await self.get_db()
         if db:
             await db.update_greetings_config(self.guild.id, join_channel_id=None)
+            self.invalidate_cache()
         await self.update_view(interaction)
 
     async def _toggle_format(self, interaction: discord.Interaction):
@@ -300,16 +355,17 @@ class JoinConfigView(BaseGreetingsView):
         db = await self.get_db()
         if db:
             await db.update_greetings_config(self.guild.id, join_format=new_fmt)
+            self.invalidate_cache()
         await self.update_view(interaction)
 
     async def _edit_message(self, interaction: discord.Interaction):
         modal = GreetingsConfigModal(
             "Edit Join Message",
             "Join Message Template",
-            self.data.get("join_message", "Welcome {mention} to {server}! You are our {member_count_ordinal} member."),
+            self.data.get("join_message") or config.DEFAULT_JOIN_MESSAGE,
             "join_message",
             self,
-            placeholder="e.g., Welcome {mention} to {server}! Check {rules_channel}.",
+            placeholder="e.g., **{username}** just joined **{server}**! Check {rules_channel}.",
         )
         await interaction.response.send_modal(modal)
 
@@ -330,6 +386,7 @@ class JoinConfigView(BaseGreetingsView):
         db = await self.get_db()
         if db:
             await db.update_greetings_config(self.guild.id, join_ping_mode=new_ping)
+            self.invalidate_cache()
         await self.update_view(interaction)
 
     async def _cycle_auto_delete(self, interaction: discord.Interaction):
@@ -344,6 +401,7 @@ class JoinConfigView(BaseGreetingsView):
         db = await self.get_db()
         if db:
             await db.update_greetings_config(self.guild.id, join_auto_delete_sec=new_del)
+            self.invalidate_cache()
         await self.update_view(interaction)
 
     async def _test_join_greeting(self, interaction: discord.Interaction):
@@ -378,21 +436,29 @@ class JoinConfigView(BaseGreetingsView):
                 timeout=5.0,
             )
             file = discord.File(buf, filename="welcome_preview.png")
-        except Exception:
-            pass
+        except Exception as e:
+            import logging
+            logging.getLogger("dexel.greetings").debug("Failed to generate welcome preview image: %s", e)
 
         join_format = self.data.get("join_format", "basic")
         header_prefix = "**[Test Mode] Join (Welcome) Greeting Preview:**\n"
 
-        view = create_v2_card_view(
-            title=f"Welcome to {self.guild.name}!",
-            description=f"{header_prefix}{msg_text}",
-            footer=f"{self.guild.name} • {placeholders['member_count_ordinal']} Member",
-            accent_color=accent_color,
-        )
         if file:
-            await interaction.followup.send(file=file, view=view, ephemeral=True)
+            embed = create_card(
+                title=f"Welcome to {self.guild.name}!",
+                description=f"{header_prefix}{msg_text}",
+                footer=f"{self.guild.name} • {placeholders['member_count_ordinal']} Member",
+                image_url="attachment://welcome_preview.png",
+                color=accent_color,
+            )
+            await interaction.followup.send(file=file, embed=embed, ephemeral=True)
         else:
+            view = create_v2_card_view(
+                title=f"Welcome to {self.guild.name}!",
+                description=f"{header_prefix}{msg_text}",
+                footer=f"{self.guild.name} • {placeholders['member_count_ordinal']} Member",
+                accent_color=accent_color,
+            )
             await interaction.followup.send(view=view, ephemeral=True)
 
     async def _back_to_main(self, interaction: discord.Interaction):
@@ -414,7 +480,7 @@ class LeaveConfigView(BaseGreetingsView):
         container = discord.ui.Container(accent_color=COLOR_DEFAULT)
 
         leave_ch = f"<#{self.data['leave_channel_id']}>" if self.data.get('leave_channel_id') else "*Disabled*"
-        leave_msg = self.data.get('leave_message') or "{username} left {server}."
+        leave_msg = self.data.get('leave_message') or config.DEFAULT_LEAVE_MESSAGE
 
         header_text = (
             f"### 📤 Leave (Goodbye) Configuration — {self.guild.name}\n"
@@ -496,12 +562,14 @@ class LeaveConfigView(BaseGreetingsView):
         db = await self.get_db()
         if db:
             await db.update_greetings_config(self.guild.id, leave_channel_id=ch_id)
+            self.invalidate_cache()
         await self.update_view(interaction)
 
     async def _disable_leave_greetings(self, interaction: discord.Interaction):
         db = await self.get_db()
         if db:
             await db.update_greetings_config(self.guild.id, leave_channel_id=None)
+            self.invalidate_cache()
         await self.update_view(interaction)
 
     async def _toggle_format(self, interaction: discord.Interaction):
@@ -509,16 +577,17 @@ class LeaveConfigView(BaseGreetingsView):
         db = await self.get_db()
         if db:
             await db.update_greetings_config(self.guild.id, leave_format=new_fmt)
+            self.invalidate_cache()
         await self.update_view(interaction)
 
     async def _edit_message(self, interaction: discord.Interaction):
         modal = GreetingsConfigModal(
             "Edit Leave Message",
             "Leave Message Template",
-            self.data.get("leave_message", "{username} left {server} after {joined_duration}."),
+            self.data.get("leave_message") or config.DEFAULT_LEAVE_MESSAGE,
             "leave_message",
             self,
-            placeholder="e.g., {username} left {server} after {joined_duration}.",
+            placeholder="e.g., **{username}** has left **{server}**.",
         )
         await interaction.response.send_modal(modal)
 
@@ -539,6 +608,7 @@ class LeaveConfigView(BaseGreetingsView):
         db = await self.get_db()
         if db:
             await db.update_greetings_config(self.guild.id, leave_ping_mode=new_ping)
+            self.invalidate_cache()
         await self.update_view(interaction)
 
     async def _test_leave_greeting(self, interaction: discord.Interaction):
@@ -567,21 +637,29 @@ class LeaveConfigView(BaseGreetingsView):
                 timeout=5.0,
             )
             file = discord.File(buf, filename="leave_preview.png")
-        except Exception:
-            pass
+        except Exception as e:
+            import logging
+            logging.getLogger("dexel.greetings").debug("Failed to generate leave preview image: %s", e)
 
         leave_format = self.data.get("leave_format", "basic")
         header_prefix = "**[Test Mode] Leave (Goodbye) Greeting Preview:**\n"
 
-        view = create_v2_card_view(
-            title=f"Goodbye from {self.guild.name}",
-            description=f"{header_prefix}{msg_text}",
-            footer=f"{self.guild.name} • Member #{placeholders['member_count']} (Test Preview)",
-            accent_color=accent_color,
-        )
         if file:
-            await interaction.followup.send(file=file, view=view, ephemeral=True)
+            embed = create_card(
+                title=f"Goodbye from {self.guild.name}",
+                description=f"{header_prefix}{msg_text}",
+                footer=f"{self.guild.name} • Member #{placeholders['member_count']} (Test Preview)",
+                image_url="attachment://leave_preview.png",
+                color=accent_color,
+            )
+            await interaction.followup.send(file=file, embed=embed, ephemeral=True)
         else:
+            view = create_v2_card_view(
+                title=f"Goodbye from {self.guild.name}",
+                description=f"{header_prefix}{msg_text}",
+                footer=f"{self.guild.name} • Member #{placeholders['member_count']} (Test Preview)",
+                accent_color=accent_color,
+            )
             await interaction.followup.send(view=view, ephemeral=True)
 
     async def _back_to_main(self, interaction: discord.Interaction):

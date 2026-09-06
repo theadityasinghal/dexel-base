@@ -41,6 +41,17 @@ class PlanCommentModal(discord.ui.Modal, title="Plan Feedback & Adjustments"):
         else:
             await interaction.followup.send("⚠️ AI service currently unavailable.", ephemeral=True)
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        import logging
+        logging.getLogger("dexel.agent").error(f"Error in PlanCommentModal: {error}", exc_info=error)
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("An error occurred while submitting plan feedback.", ephemeral=True)
+            else:
+                await interaction.followup.send("An error occurred while submitting plan feedback.", ephemeral=True)
+        except Exception:
+            pass
+
 
 class ImplementationPlanView(discord.ui.View):
     """Interactive review view for comprehensive Implementation Plans."""
@@ -213,9 +224,13 @@ class UndoActionPlanView(discord.ui.View):
             except Exception as e:
                 revert_results.append(f"⚠️ Failed to revert {r_item.get('description', 'action')}: {str(e)}")
 
+        summary_text = "\n".join(revert_results) if revert_results else "No entities required deletion or revert."
+        if len(summary_text) > 3800:
+            summary_text = summary_text[:3750] + "\n• *(additional revert results truncated)*"
+
         rollback_embed = discord.Embed(
             title="Action Plan Rolled Back Successfully",
-            description="\n".join(revert_results) if revert_results else "No entities required deletion or revert.",
+            description=summary_text,
             color=COLOR_DEFAULT,
         )
         rollback_embed.set_footer(text=f"Rolled back by {interaction.user.display_name}")
@@ -244,8 +259,10 @@ class UndoActionPlanView(discord.ui.View):
                 await msg.edit(embed=rollback_embed, view=self)
             else:
                 await interaction.followup.send(embed=rollback_embed)
-        except Exception:
-            await interaction.followup.send(embed=rollback_embed)
+        except (discord.NotFound, discord.HTTPException) as e:
+            logger.debug(f"[UndoActionPlanView] Message/channel was deleted or unavailable during rollback edit: {e}")
+        except Exception as e:
+            logger.warning(f"[UndoActionPlanView] Unexpected error updating message on rollback: {e}")
 
 
 class BatchActionPlanView(discord.ui.View):
@@ -400,6 +417,8 @@ class BatchActionPlanView(discord.ui.View):
                 self.plan_state.rollback_actions.extend(executed_rollback_items)
 
         summary_text = "\n".join(execution_results) if execution_results else "No actions were staged."
+        if len(summary_text) > 3800:
+            summary_text = summary_text[:3750] + f"\n• *(+{len(execution_results)} total actions executed; details truncated)*"
         exec_title = f"Action Plan (Phase {self.phase_number}) Executed" if self.phase_number else "Action Plan Executed"
         embed = discord.Embed(
             title=exec_title,
@@ -459,8 +478,10 @@ class BatchActionPlanView(discord.ui.View):
                 sent = await interaction.followup.send(embed=embed, view=undo_view)
                 if undo_view and sent:
                     undo_view.message = sent
-        except Exception:
-            await interaction.followup.send(embed=embed)
+        except (discord.NotFound, discord.HTTPException) as e:
+            logger.debug(f"[BatchActionPlanView] Message/channel was deleted or unavailable during approve edit: {e}")
+        except Exception as e:
+            logger.warning(f"[BatchActionPlanView] Unexpected error updating message on approval: {e}")
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, custom_id="batch_cancel")
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -507,8 +528,10 @@ class BatchActionPlanView(discord.ui.View):
                     await interaction.response.edit_message(embed=embed, view=self)
             else:
                 await interaction.response.send_message(embed=embed, ephemeral=True)
-        except Exception:
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+        except (discord.NotFound, discord.HTTPException) as e:
+            logger.debug(f"[BatchActionPlanView] Message/channel was deleted or unavailable during cancel edit: {e}")
+        except Exception as e:
+            logger.warning(f"[BatchActionPlanView] Unexpected error updating message on cancel: {e}")
 
 
 
@@ -601,19 +624,31 @@ def build_staged_actions_embed(ctx: ToolContext) -> discord.Embed:
     """Builds a dedicated action plan embed explicitly listing all staged actions and Dry-Run impact metrics requiring user approval."""
     actions = getattr(ctx, "staged_actions", [])
     count = len(actions)
+    if not actions:
+        return discord.Embed(
+            title="Action Plan — No Staged Actions",
+            description="No actions are currently staged for execution.",
+            color=COLOR_DEFAULT,
+        )
+
+    title_text = f"Action Plan — Confirmation Required ({count} Action{'s' if count != 1 else ''})"[:250]
     embed = discord.Embed(
-        title=f"Action Plan — Confirmation Required ({count} Action{'s' if count != 1 else ''})",
+        title=title_text,
         description="The following staged action(s) require manual confirmation before being executed on the server:",
         color=COLOR_DEFAULT,
     )
 
+    MAX_EMBED_CHARS = 5200
+    MAX_FIELDS = 20
+    footer_text = "Click 'Execute' below to proceed or 'Cancel' to discard."
+
     for idx, act in enumerate(actions, start=1):
-        action_name = act.get("action_type", act.get("name", "Action").title())
-        target_name = act.get("target_name", str(act.get("target_id", "Unknown")))
+        action_name = str(act.get("action_type", act.get("name", "Action").title()))[:80]
+        target_name = str(act.get("target_name", act.get("target_id", "Unknown")))[:50]
         target_id = act.get("target_id", "N/A")
-        reason = act.get("reason", "No reason provided")
-        impact = act.get("impact_details")
-        hierarchy = act.get("hierarchy_check")
+        reason = str(act.get("reason", "No reason provided"))[:150]
+        impact = str(act.get("impact_details"))[:150] if act.get("impact_details") else None
+        hierarchy = str(act.get("hierarchy_check"))[:100] if act.get("hierarchy_check") else None
 
         val_lines = [
             f"• **Target**: `{target_name}` (<@{target_id}>)" if str(target_id).isdigit() else f"• **Target**: `{target_name}`",
@@ -624,13 +659,27 @@ def build_staged_actions_embed(ctx: ToolContext) -> discord.Embed:
         if hierarchy:
             val_lines.append(f"• **Safety Check**: {hierarchy}")
 
+        field_name = f"{idx}. {action_name}"[:250]
+        field_value = "\n".join(val_lines)[:1000]
+
+        # Check if adding this field exceeds our budget or max fields
+        projected_len = len(embed) + len(field_name) + len(field_value) + len(footer_text) + 200
+        if len(embed.fields) >= MAX_FIELDS or projected_len > MAX_EMBED_CHARS:
+            remaining = count - idx + 1
+            embed.add_field(
+                name="Additional Staged Actions",
+                value=f"• ... and **{remaining}** more staged action(s) will be executed on confirmation.",
+                inline=False,
+            )
+            break
+
         embed.add_field(
-            name=f"{idx}. {action_name}",
-            value="\n".join(val_lines),
+            name=field_name,
+            value=field_value,
             inline=False,
         )
 
-    embed.set_footer(text="Click 'Execute' below to proceed or 'Cancel' to discard.")
+    embed.set_footer(text=footer_text)
     return embed
 
 

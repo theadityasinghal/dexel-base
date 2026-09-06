@@ -10,6 +10,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from config import config
+from utils.crypto import scrub_sensitive_data, mask_secret_value, is_sensitive_key_name
 from utils.ui import COLOR_DEFAULT
 
 logger = logging.getLogger("dexel.error_logger")
@@ -30,7 +31,9 @@ class ErrorLogger:
         b = bot or cls._bot_instance
         if not b:
             return None
-        channel_id = config.ERROR_LOG_CHANNEL_ID
+        channel_id = getattr(config, "ERROR_LOG_CHANNEL_ID", 0)
+        if not channel_id:
+            return None
         channel = b.get_channel(channel_id)
         if not channel:
             try:

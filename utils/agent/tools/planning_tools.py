@@ -31,21 +31,40 @@ class PlanState:
 
 def build_plan_embed_and_file(plan: PlanState, author_name: str) -> tuple[discord.Embed, discord.File]:
     """Constructs a Discord Embed and an attached .md file for the Implementation Plan."""
+    title_text = f"Implementation Plan: {plan.title}"[:250]
+    summary_text = (plan.summary or "A comprehensive multi-phase plan has been drafted for your review.")[:2000]
     embed = discord.Embed(
-        title=f"Implementation Plan: {plan.title}",
-        description=plan.summary or "A comprehensive multi-phase plan has been drafted for your review.",
+        title=title_text,
+        description=summary_text,
         color=COLOR_DEFAULT,
     )
 
+    MAX_PLAN_EMBED_CHARS = 4800
+    MAX_PHASE_FIELDS = 12
+
     if plan.phases:
         for idx, phase in enumerate(plan.phases, start=1):
-            phase_name = phase.get("name", f"Phase {idx}")
-            phase_desc = phase.get("description", "Details in attached plan.")
+            phase_name = str(phase.get("name", f"Phase {idx}"))[:80]
+            phase_desc = str(phase.get("description", "Details in attached plan."))[:150]
             items = phase.get("items", [])
-            items_text = "\n".join(f"• {it}" for it in items[:4]) if items else phase_desc
+            items_text = "\n".join(f"• {str(it)[:100]}" for it in items[:4]) if items else phase_desc
             if len(items) > 4:
                 items_text += f"\n• *(+{len(items) - 4} more items)*"
-            embed.add_field(name=f"Phase {idx}: {phase_name}", value=items_text, inline=False)
+
+            field_name = f"Phase {idx}: {phase_name}"[:250]
+            field_value = items_text[:1000]
+
+            projected_len = len(embed) + len(field_name) + len(field_value) + 200
+            if len(embed.fields) >= MAX_PHASE_FIELDS or projected_len > MAX_PLAN_EMBED_CHARS:
+                remaining = len(plan.phases) - idx + 1
+                embed.add_field(
+                    name="Additional Phases",
+                    value=f"• *(+{remaining} additional phases detailed in attached file)*",
+                    inline=False,
+                )
+                break
+
+            embed.add_field(name=field_name, value=field_value, inline=False)
 
     status_str = {
         "pending_review": "⏳ Pending User Review & Approval",
@@ -54,8 +73,8 @@ def build_plan_embed_and_file(plan: PlanState, author_name: str) -> tuple[discor
         "cancelled": "🛑 Cancelled",
     }.get(plan.status, plan.status)
 
-    embed.add_field(name="Plan Status", value=status_str, inline=True)
-    embed.set_footer(text=f"Requested by {author_name} • Click Approve to begin execution or Comment to adjust")
+    embed.add_field(name="Plan Status", value=str(status_str)[:100], inline=True)
+    embed.set_footer(text=f"Requested by {author_name[:50]} • Click Approve to begin execution or Comment to adjust"[:2000])
 
     # Generate .md attachment
     file_bytes = plan.markdown_content.encode("utf-8")

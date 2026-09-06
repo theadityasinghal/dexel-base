@@ -26,59 +26,125 @@ async def get_user_memory(ctx: ToolContext) -> Dict[str, Any]:
 
 
 @registry.register(
-    name="save_user_memory_fact",
-    description="Explicitly save or update a permanent fact, rule, project, career, or preference in the user's long-term memory. Use this whenever the user asks to remember something, update memory, or state a persistent fact.",
+    name="update_user_memory",
+    description="Update, modify, add to, or remove facts from the user's long-term memory profile using a natural language instruction (e.g. 'Remove my work context', 'Forget the JOSAA admissions project', 'User now uses Arch Linux', 'Update semester to Semester 4'). Automatically synthesizes and reorganizes the narrative memory.",
     parameters={
         "type": "object",
         "properties": {
-            "category": {
+            "instruction": {
                 "type": "string",
-                "enum": ["Instructions", "Identity", "Career", "Projects", "Preferences"],
-                "description": "Category of memory to update.",
-            },
-            "fact": {
-                "type": "string",
-                "description": "The exact fact or preference to remember (e.g. 'Prefers code snippets in Python', 'Works at Acme Corp', 'Building project Dexel').",
+                "description": "Natural language instruction describing what to add, update, remove, wipe, or revise in user memory.",
             },
         },
-        "required": ["category", "fact"],
+        "required": ["instruction"],
     },
     category="memory",
 )
-async def save_user_memory_fact(ctx: ToolContext, category: str, fact: str) -> Dict[str, Any]:
+async def update_user_memory(ctx: ToolContext, instruction: str) -> Dict[str, Any]:
     db = ctx.db
     if not db:
         return {"error": "Database service unavailable."}
 
     current_memory = await db.get_user_memory(ctx.author_id) or ""
-    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    new_entry = f"[{today_str}] - {fact.strip()}"
+    
+    from utils.memory_manager import prompt_update_memory
+    from utils.llm import LLMHelper
+    import logging
+    mem_logger = logging.getLogger("dexel.memory_tools")
+    
+    llm = getattr(ctx.bot, "llm", None) if ctx.bot else None
+    if not llm:
+        try:
+            llm = LLMHelper()
+        except Exception:
+            llm = None
 
-    header = f"## {category}"
-    lines = current_memory.split("\n") if current_memory else []
+    if llm:
+        try:
+            updated_memory = await prompt_update_memory(
+                llm_instance=llm,
+                db=db,
+                user_id=ctx.author_id,
+                user_prompt=instruction.strip(),
+                current_memory=current_memory,
+            )
+            return {
+                "status": "success",
+                "message": f"Successfully updated memory: {instruction.strip()}",
+                "updated_memory": updated_memory,
+            }
+        except Exception as e:
+            mem_logger.error(f"[MemoryTools] Error updating memory: {e}", exc_info=True)
+            return {
+                "status": "error",
+                "message": f"Memory update failed: {str(e)}",
+            }
 
-    if header in lines:
-        # Find section and append under category
-        idx = lines.index(header)
-        insert_idx = idx + 1
-        while insert_idx < len(lines) and not lines[insert_idx].startswith("## "):
-            insert_idx += 1
-        lines.insert(insert_idx, new_entry)
-        updated_memory = "\n".join(lines).strip()
-    else:
-        # Append new section
-        updated_memory = (
-            f"{current_memory.strip()}\n\n{header}\n{new_entry}"
-            if current_memory.strip()
-            else f"{header}\n{new_entry}"
-        )
+    return {
+        "status": "error",
+        "message": "Memory update synthesis unavailable. Please try again shortly.",
+    }
 
-    await db.set_user_memory(ctx.author_id, updated_memory)
+
+@registry.register(
+    name="set_user_memory_document",
+    description="Directly overwrite or replace the user's full long-term memory document with a formatted Markdown memory summary. Use when providing a full updated profile or removing major sections directly.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "memory": {
+                "type": "string",
+                "description": "The complete, formatted Markdown memory summary document.",
+            },
+        },
+        "required": ["memory"],
+    },
+    category="memory",
+)
+async def set_user_memory_document(ctx: ToolContext, memory: str) -> Dict[str, Any]:
+    db = ctx.db
+    if not db:
+        return {"error": "Database service unavailable."}
+
+    clean_mem = memory.strip()
+    if clean_mem.startswith("```markdown"):
+        clean_mem = clean_mem[len("```markdown"):].strip()
+    elif clean_mem.startswith("```"):
+        clean_mem = clean_mem[3:].strip()
+    if clean_mem.endswith("```"):
+        clean_mem = clean_mem[:-3].strip()
+
+    await db.set_user_memory(ctx.author_id, clean_mem)
+    try:
+        from utils.ai_cache import ai_cache
+        ai_cache.update_cached_user_memory(ctx.author_id, clean_mem)
+    except Exception:
+        pass
+
     return {
         "status": "success",
-        "message": f"Saved fact under '{category}': {fact}",
-        "updated_memory": updated_memory,
+        "message": "User memory document has been successfully updated.",
+        "updated_memory": clean_mem,
     }
+
+
+@registry.register(
+    name="save_user_memory_fact",
+    description="Save or update a specific fact, preference, or detail in the user's long-term memory. Use this whenever the user asks to remember something or state a persistent fact.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "fact": {
+                "type": "string",
+                "description": "The fact, preference, or context to record in user memory.",
+            },
+        },
+        "required": ["fact"],
+    },
+    category="memory",
+)
+async def save_user_memory_fact(ctx: ToolContext, fact: str) -> Dict[str, Any]:
+    return await update_user_memory(ctx, instruction=f"Remember that {fact.strip()}")
 
 
 @registry.register(
@@ -96,4 +162,10 @@ async def clear_user_memory(ctx: ToolContext) -> Dict[str, Any]:
         return {"error": "Database service unavailable."}
 
     await db.set_user_memory(ctx.author_id, "")
+    try:
+        from utils.ai_cache import ai_cache
+        ai_cache.update_cached_user_memory(ctx.author_id, "")
+    except Exception:
+        pass
+
     return {"status": "success", "message": "All long-term memories for your account have been successfully cleared."}

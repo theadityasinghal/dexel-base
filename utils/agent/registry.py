@@ -65,12 +65,20 @@ SPECIALIST_SYSTEM_PROMPTS: Dict[str, str] = {
         "- Diagnose root causes clearly and provide step-by-step guidance.\n"
         "- If human staff attention is needed, stage or confirm staff escalation cleanly."
     ),
+    "memory": (
+        "You are the Memory & Personalization Specialist for Dexel.\n"
+        "Your mission is managing user long-term facts, contextual profiles, and preferences accurately.\n"
+        "Rules:\n"
+        "- Synthesize facts faithfully from explicit user statements.\n"
+        "- Completely remove, wipe, or excise sections or facts when instructed.\n"
+        "- Never hallucinate unstated details."
+    ),
     "general": (
         "You are the General Coordinator agent for Dexel.\n"
         "Your mission is orchestrating complex user requests, general conversation, intent routing, and synthesizing "
         "findings from specialized subagents.\n"
         "Rules:\n"
-        "- When a task requires specialized domain actions, delegate to the appropriate specialist ('server_admin', 'moderation', 'research', 'community', 'support').\n"
+        "- When a task requires specialized domain actions, delegate to the appropriate specialist ('server_admin', 'moderation', 'research', 'community', 'support', 'memory').\n"
         "- MAXIMIZE CONCURRENCY: When performing multi-action operations, run/stage all independent actions simultaneously in parallel.\n"
         "- POST-EXECUTION REPORTING: When an Action Plan or phase executes on Discord, review the results, clearly tell the user what was completed, and confirm the updated state in the conversation.\n"
         "- ANTI-STALE & TEMPORAL AWARENESS: Distinguish between active commands and past/stale conversation context. Never treat conversational fillers ('run', 'ab hoga', 'karo', 'ok', etc.) or jokes as orders to execute past moderation tasks.\n"
@@ -98,9 +106,9 @@ SUBAGENTS: Dict[str, Dict[str, str]] = {
     "research": {
         "id": "research",
         "name": "Research Specialist",
-        "emoji": "🔬",
+        "emoji": "🔍",
         "title": "Research Specialist",
-        "description": "Performs web searches, arXiv research, webpage reading, and mathematical computations.",
+        "description": "Performs external research via web search, webpage reading, and academic papers.",
         "prompt": SPECIALIST_SYSTEM_PROMPTS["research"],
     },
     "community": {
@@ -108,7 +116,7 @@ SUBAGENTS: Dict[str, Dict[str, str]] = {
         "name": "Community Assistant",
         "emoji": "👥",
         "title": "Community Assistant",
-        "description": "Handles member lookups, server overviews, and user memory.",
+        "description": "Handles member lookups, server overviews, activity, and community tools.",
         "prompt": SPECIALIST_SYSTEM_PROMPTS["community"],
     },
     "support": {
@@ -116,8 +124,16 @@ SUBAGENTS: Dict[str, Dict[str, str]] = {
         "name": "Support Specialist",
         "emoji": "🎫",
         "title": "Support Specialist",
-        "description": "Assists users in support tickets, manages ticket workflows, FAQ search, and staff escalation.",
+        "description": "Manages ticketing diagnostics, server FAQs, and help requests.",
         "prompt": SPECIALIST_SYSTEM_PROMPTS["support"],
+    },
+    "memory": {
+        "id": "memory",
+        "name": "Memory Specialist",
+        "emoji": "🧠",
+        "title": "Memory Specialist",
+        "description": "Retains, synthesizes, and updates long-term user facts and contextual memory.",
+        "prompt": SPECIALIST_SYSTEM_PROMPTS["memory"],
     },
     "general": {
         "id": "general",
@@ -340,8 +356,6 @@ class ToolRegistry:
                 hint = get_diagnostic_hint(str(res["error"]))
                 if hint:
                     res["recovery_hint"] = hint
-
-            return res
 
             return res
         except Exception as e:

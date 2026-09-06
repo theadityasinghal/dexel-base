@@ -1,12 +1,16 @@
+import asyncio
+import io
 import logging
+import re
 import time
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 from utils.decorators import require_bot_in_guild
+from utils.image_generator import ImageGenerator, LeaderboardEntry
 from utils.rate_limiter import command_cooldown
 from utils.ui import (
     COLOR_DEFAULT,
@@ -22,6 +26,8 @@ logger = logging.getLogger("dexel.starboard")
 MEDAL_EMOJIS = ["🥇", "🥈", "🥉"]
 
 
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
+@app_commands.allowed_installs(guilds=True, users=False)
 class Starboard(commands.GroupCog, name="starboard", description="Dexel Starboard & Community Highlights"):
     """
     Advanced Starboard Cog for Dexel.
@@ -34,14 +40,49 @@ class Starboard(commands.GroupCog, name="starboard", description="Dexel Starboar
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self._config_cache: Dict[int, Tuple[Dict[str, Any], float]] = {}
-        self._in_flight: Set[int] = set()
+        self._locks: Dict[int, asyncio.Lock] = {}
 
     async def _get_db(self) -> Any:
+        if hasattr(self.bot, "get_db"):
+            return await self.bot.get_db()
         db = getattr(self.bot, "db_manager", None)
-        if not db and getattr(self.bot, "db_pool", None):
+        if not db and getattr(self.bot, "supabase_db", None):
             from utils.db import DatabaseManager
-            db = DatabaseManager(self.bot.db_pool)
+            db = DatabaseManager(self.bot.supabase_db)
         return db
+
+    def _get_lock(self, message_id: int) -> asyncio.Lock:
+        if message_id not in self._locks:
+            self._locks[message_id] = asyncio.Lock()
+        return self._locks[message_id]
+
+    async def _get_or_fetch_channel(self, channel_id: int) -> Optional[discord.abc.GuildChannel]:
+        """Fetch channel from memory cache or Discord REST with timeout."""
+        if not channel_id:
+            return None
+        channel = self.bot.get_channel(channel_id)
+        if channel is None:
+            try:
+                channel = await asyncio.wait_for(self.bot.fetch_channel(channel_id), timeout=6.0)
+            except Exception:
+                return None
+        return channel
+
+    def _emoji_matches(self, emoji: Any, star_emoji: str) -> bool:
+        """Robust emoji matcher supporting unicode, partial emojis, custom IDs, and animated formats."""
+        if not emoji or not star_emoji:
+            return False
+        star_emoji = star_emoji.strip()
+        if str(emoji) == star_emoji:
+            return True
+        emoji_id = getattr(emoji, "id", None)
+        if emoji_id is not None:
+            if str(emoji_id) in star_emoji:
+                return True
+        emoji_name = getattr(emoji, "name", None)
+        if emoji_name is not None and emoji_name == star_emoji:
+            return True
+        return False
 
     # =========================================================================
     # 1. CONFIG CACHE
@@ -49,6 +90,11 @@ class Starboard(commands.GroupCog, name="starboard", description="Dexel Starboar
 
     def invalidate_config_cache(self, guild_id: int) -> None:
         self._config_cache.pop(guild_id, None)
+        try:
+            from utils.config_cache import ConfigCacheManager
+            ConfigCacheManager.invalidate_guild(self.bot, guild_id, "starboard")
+        except Exception:
+            pass
 
     async def _get_config(self, guild_id: int) -> Optional[Dict[str, Any]]:
         cached = self._config_cache.get(guild_id)
@@ -65,7 +111,7 @@ class Starboard(commands.GroupCog, name="starboard", description="Dexel Starboar
         return cfg
 
     # =========================================================================
-    # 2. REACTION ENGINE
+    # 2. REACTION ENGINE & LISTENERS
     # =========================================================================
 
     @commands.Cog.listener()
@@ -84,26 +130,47 @@ class Starboard(commands.GroupCog, name="starboard", description="Dexel Starboar
     async def on_raw_reaction_clear(self, payload: discord.RawReactionClearEvent) -> None:
         await self._handle_clear(payload)
 
+    @commands.Cog.listener()
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
+        await self._handle_message_delete(payload.message_id)
+
+    @commands.Cog.listener()
+    async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent) -> None:
+        for mid in payload.message_ids:
+            await self._handle_message_delete(mid)
+
+    async def _handle_message_delete(self, message_id: int) -> None:
+        """Clean up or update starboard mappings when an original message is deleted."""
+        try:
+            db = await self._get_db()
+            if not db:
+                return
+            entry = await db.get_starboard_entry(message_id)
+            if entry:
+                await db.delete_starboard_entry(message_id)
+        except Exception as e:
+            logger.debug(f"Error handling message delete for starboard message {message_id}: {e}")
+
     async def _handle_reaction(self, payload: discord.RawReactionActionEvent) -> None:
         """Filter and dispatch a single reaction add/remove event."""
-        if payload.guild_id is None or payload.user_id == self.bot.user.id:
+        if payload.guild_id is None or (self.bot.user and payload.user_id == self.bot.user.id):
             return
 
         cfg = await self._get_config(payload.guild_id)
         if not cfg or not cfg.get("enabled") or not cfg.get("channel_id"):
             return
 
-        # Never star the starboard itself, ignored channels, or foreign emojis
+        # Never star the starboard itself, ignored channels, or non-matching emojis
         if payload.channel_id == cfg["channel_id"]:
             return
         if payload.channel_id in cfg.get("ignore_channels", []):
             return
-        if str(payload.emoji) != cfg.get("star_emoji", "⭐"):
+        if not self._emoji_matches(payload.emoji, cfg.get("star_emoji", "⭐")):
             return
 
         await self._process_message(payload.guild_id, payload.channel_id, payload.message_id, cfg)
 
-    async def _handle_clear(self, payload) -> None:
+    async def _handle_clear(self, payload: Any) -> None:
         """Reaction clears drop the live count to zero for tracked messages."""
         if payload.guild_id is None:
             return
@@ -113,54 +180,63 @@ class Starboard(commands.GroupCog, name="starboard", description="Dexel Starboar
             return
 
         emoji = getattr(payload, "emoji", None)
-        if emoji is not None and str(emoji) != cfg.get("star_emoji", "⭐"):
+        if emoji is not None and not self._emoji_matches(emoji, cfg.get("star_emoji", "⭐")):
             return
 
         await self._process_message(payload.guild_id, payload.channel_id, payload.message_id, cfg)
 
     async def _process_message(self, guild_id: int, channel_id: int, message_id: int, cfg: Dict[str, Any]) -> None:
-        """Core state machine: count stars, post on threshold crossing, keep embeds in sync."""
-        if message_id in self._in_flight:
-            return
-        self._in_flight.add(message_id)
-        try:
-            db = await self._get_db()
-            if not db:
-                return
-
-            channel = self.bot.get_channel(channel_id)
-            if channel is None:
-                channel = await self.bot.fetch_channel(channel_id)
-
+        """Core state machine: acquire per-message lock, count stars, post on threshold crossing, sync embeds."""
+        lock = self._get_lock(message_id)
+        async with lock:
             try:
-                message = await channel.fetch_message(message_id)
-            except (discord.NotFound, discord.Forbidden):
-                # Original deleted or inaccessible — the embed snapshot stands
-                return
+                db = await self._get_db()
+                if not db:
+                    return
 
-            if message.author.bot and not cfg.get("allow_bots", False):
-                return
+                channel = await self._get_or_fetch_channel(channel_id)
+                if channel is None:
+                    return
 
-            count = await self._count_stars(message, cfg)
-            entry = await db.get_starboard_entry(message_id)
+                try:
+                    message = await asyncio.wait_for(channel.fetch_message(message_id), timeout=8.0)
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException, asyncio.TimeoutError):
+                    # Original message deleted or inaccessible — embed snapshot stands
+                    return
 
-            if entry:
-                if count != entry["star_count"]:
-                    await db.update_starboard_count(message_id, count)
-                    await self._sync_starboard_post(db, entry, message, count, cfg)
-            elif count >= cfg.get("threshold", 3):
-                await self._post_starboard_entry(db, message, count, cfg)
-        except Exception:
-            logger.exception(f"Error processing starboard reaction for message {message_id}")
-        finally:
-            self._in_flight.discard(message_id)
+                if message.author.bot and not cfg.get("allow_bots", False):
+                    return
+
+                # NSFW Isolation Guard: Do not post NSFW source messages into SFW starboard channels
+                source_is_nsfw = getattr(channel, "is_nsfw", lambda: False)() if callable(getattr(channel, "is_nsfw", None)) else getattr(channel, "nsfw", False)
+                sb_channel = await self._get_or_fetch_channel(cfg["channel_id"])
+                if sb_channel is not None:
+                    sb_is_nsfw = getattr(sb_channel, "is_nsfw", lambda: False)() if callable(getattr(sb_channel, "is_nsfw", None)) else getattr(sb_channel, "nsfw", False)
+                    if source_is_nsfw and not sb_is_nsfw:
+                        logger.debug(f"Skipping starboard entry for message {message_id}: source is NSFW and starboard is SFW.")
+                        return
+
+                count = await self._count_stars(message, cfg)
+                entry = await db.get_starboard_entry(message_id)
+
+                if entry:
+                    if count != entry["star_count"]:
+                        await db.update_starboard_count(message_id, count)
+                        await self._sync_starboard_post(db, entry, message, count, cfg)
+                elif count >= cfg.get("threshold", 3):
+                    await self._post_starboard_entry(db, message, count, cfg)
+            except Exception:
+                logger.exception(f"Error processing starboard reaction for message {message_id}")
+            finally:
+                if not lock.locked():
+                    self._locks.pop(message_id, None)
 
     async def _count_stars(self, message: discord.Message, cfg: Dict[str, Any]) -> int:
         """Count qualifying reactors (bots excluded, optional self-star exclusion)."""
         star_emoji = cfg.get("star_emoji", "⭐")
         reaction = None
         for r in message.reactions:
-            if str(r.emoji) == star_emoji:
+            if self._emoji_matches(r.emoji, star_emoji):
                 reaction = r
                 break
         if reaction is None:
@@ -168,12 +244,16 @@ class Starboard(commands.GroupCog, name="starboard", description="Dexel Starboar
 
         allow_self = cfg.get("allow_self_star", True)
         count = 0
-        async for user in reaction.users():
-            if user.bot:
-                continue
-            if not allow_self and user.id == message.author.id:
-                continue
-            count += 1
+        try:
+            async for user in reaction.users(limit=500):
+                if user.bot:
+                    continue
+                if not allow_self and user.id == message.author.id:
+                    continue
+                count += 1
+        except discord.HTTPException:
+            # Fallback to reaction count if reactor list pagination fails
+            count = max(0, reaction.count - (1 if not allow_self else 0))
         return count
 
     async def _sync_starboard_post(
@@ -190,45 +270,73 @@ class Starboard(commands.GroupCog, name="starboard", description="Dexel Starboar
         if not sb_channel_id or not sb_message_id:
             return
 
-        channel = self.bot.get_channel(sb_channel_id)
-        if channel is None:
+        channel = await self._get_or_fetch_channel(sb_channel_id)
+        if channel is None or not isinstance(channel, (discord.TextChannel, discord.Thread, discord.VoiceChannel)):
             return
 
         try:
-            sb_message = await channel.fetch_message(sb_message_id)
-            await sb_message.edit(embed=self._build_embed(message, count, cfg))
+            sb_message = await asyncio.wait_for(channel.fetch_message(sb_message_id), timeout=8.0)
+            await asyncio.wait_for(sb_message.edit(embed=self._build_embed(message, count, cfg)), timeout=8.0)
         except discord.NotFound:
             # Starboard post was removed — repost if the message still qualifies
             if count >= cfg.get("threshold", 3):
                 await self._post_starboard_entry(db, message, count, cfg)
-        except (discord.Forbidden, discord.HTTPException):
-            # Transient failure — leave mapping intact so the next event retries the edit
+            else:
+                await db.delete_starboard_entry(message.id)
+        except (discord.Forbidden, discord.HTTPException, asyncio.TimeoutError):
             pass
 
     async def _post_starboard_entry(self, db: Any, message: discord.Message, count: int, cfg: Dict[str, Any]) -> None:
         """Post a fresh starboard embed and persist the message mapping."""
-        channel = self.bot.get_channel(cfg["channel_id"])
-        if channel is None:
+        channel = await self._get_or_fetch_channel(cfg["channel_id"])
+        if channel is None or not isinstance(channel, (discord.TextChannel, discord.Thread, discord.VoiceChannel)):
+            logger.info(f"[Starboard] Channel {cfg['channel_id']} in guild {cfg['guild_id']} deleted or inaccessible. Clearing starboard channel.")
+            self.invalidate_config_cache(cfg["guild_id"])
+            await db.update_starboard_config(cfg["guild_id"], channel_id=None)
+            return
+
+        perms = channel.permissions_for(channel.guild.me)
+        if not (perms.send_messages and perms.embed_links and perms.view_channel):
+            logger.info(f"[Starboard] Lacking permissions (send/embed/view) in starboard channel {channel.id} in guild {cfg['guild_id']}. Clearing.")
+            self.invalidate_config_cache(cfg["guild_id"])
+            await db.update_starboard_config(cfg["guild_id"], channel_id=None)
+            return
+
+        # Double check if an entry was created in a race window
+        existing = await db.get_starboard_entry(message.id)
+        if existing and existing.get("starboard_message_id"):
+            await self._sync_starboard_post(db, existing, message, count, cfg)
             return
 
         try:
-            sb_message = await channel.send(embed=self._build_embed(message, count, cfg))
-        except discord.HTTPException:
+            sb_message = await asyncio.wait_for(
+                channel.send(embed=self._build_embed(message, count, cfg)),
+                timeout=8.0,
+            )
+        except (discord.NotFound, discord.Forbidden) as e:
+            logger.warning(f"[Starboard] Failed to post starboard embed in channel {channel.id} (404/403: {e}). Clearing starboard channel.")
+            self.invalidate_config_cache(cfg["guild_id"])
+            await db.update_starboard_config(cfg["guild_id"], channel_id=None)
+            return
+        except (discord.HTTPException, asyncio.TimeoutError):
             logger.warning(f"Failed to post starboard embed for message {message.id}")
             return
 
-        await db.upsert_starboard_entry(
-            guild_id=cfg["guild_id"],
-            channel_id=message.channel.id,
-            message_id=message.id,
-            author_id=message.author.id,
-            starboard_channel_id=sb_message.channel.id,
-            starboard_message_id=sb_message.id,
-            star_count=count,
-        )
+        try:
+            await db.upsert_starboard_entry(
+                guild_id=cfg["guild_id"],
+                channel_id=message.channel.id,
+                message_id=message.id,
+                author_id=message.author.id,
+                starboard_channel_id=sb_message.channel.id,
+                starboard_message_id=sb_message.id,
+                star_count=count,
+            )
+        except Exception as db_err:
+            logger.error(f"Failed to record starboard entry in database for message {message.id}: {db_err}")
 
     def _build_embed(self, message: discord.Message, count: int, cfg: Dict[str, Any]) -> discord.Embed:
-        """Classic starboard embed: author block, content snapshot, image, jump link."""
+        """Classic starboard embed: author block, sanitized content snapshot, image, jump link."""
         star_emoji = cfg.get("star_emoji", "⭐")
         author = message.author
         channel_name = getattr(message.channel, "name", "unknown")
@@ -246,16 +354,25 @@ class Starboard(commands.GroupCog, name="starboard", description="Dexel Starboar
         if content:
             if len(content) > 1000:
                 content = content[:1000] + "..."
+                # Prevent unclosed spoiler unmasking
+                if content.count("||") % 2 != 0:
+                    content += "||"
         else:
             content = "*[No text content]*"
 
         image_url: Optional[str] = None
-        extra_attachments: list = []
+        extra_attachments: List[discord.Attachment] = []
         for attachment in message.attachments:
-            if attachment.content_type and attachment.content_type.startswith("image/") and image_url is None:
+            if (
+                attachment.content_type
+                and attachment.content_type.startswith("image/")
+                and not attachment.is_spoiler()
+                and image_url is None
+            ):
                 image_url = attachment.url
             else:
                 extra_attachments.append(attachment)
+
         if image_url is None:
             for e in message.embeds:
                 if e.image and e.image.url:
@@ -267,8 +384,16 @@ class Starboard(commands.GroupCog, name="starboard", description="Dexel Starboar
 
         desc_parts = [content]
         if extra_attachments:
-            links = ", ".join(f"[{a.filename}]({a.url})" for a in extra_attachments[:3])
-            desc_parts.append(f"**Attachments**: {links}")
+            # Sanitize attachment filenames to prevent markdown link injection/spoofing
+            safe_links = []
+            for a in extra_attachments[:3]:
+                safe_name = re.sub(r"[\[\]\(\)\n\r]", "_", a.filename)
+                if a.is_spoiler():
+                    safe_links.append(f"||[{safe_name}]({a.url})||")
+                else:
+                    safe_links.append(f"[{safe_name}]({a.url})")
+            desc_parts.append(f"**Attachments**: {', '.join(safe_links)}")
+
         desc_parts.append(f"[Jump to message]({message.jump_url})")
         embed.description = "\n\n".join(desc_parts)
 
@@ -320,6 +445,182 @@ class Starboard(commands.GroupCog, name="starboard", description="Dexel Starboar
         dashboard = StarboardDashboardView(self.bot, interaction.user.id, guild, data)
         await interaction.response.send_message(view=dashboard)
 
+class StarboardLeaderboardView(ModernV2LayoutView):
+    """Components V2 view for Starboard engagement leaderboards with rendered image cards."""
+
+    def __init__(
+        self,
+        bot: commands.Bot,
+        guild: discord.Guild,
+        author_id: int,
+        top_members: List[Dict[str, Any]],
+        top_messages: List[Dict[str, Any]],
+        stats: Dict[str, Any],
+        view_mode: str = "members",
+    ):
+        super().__init__(timeout=600.0)
+        self.bot = bot
+        self.guild = guild
+        self.author_id = author_id
+        self.top_members = top_members
+        self.top_messages = top_messages
+        self.stats = stats
+        self.view_mode = view_mode
+        self.image_gen = ImageGenerator()
+        self._build_layout()
+
+    def _build_layout(self) -> None:
+        self.clear_items()
+        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
+
+        # Image Card MediaGallery
+        container.add_item(
+            discord.ui.MediaGallery(
+                discord.MediaGalleryItem("attachment://starboard_leaderboard.png")
+            )
+        )
+        container.add_item(discord.ui.Separator(visible=True))
+
+        # Dropdown View Mode Switcher
+        select_row = discord.ui.ActionRow()
+        select_menu = discord.ui.Select(
+            placeholder="Switch Leaderboard View...",
+            options=[
+                discord.SelectOption(
+                    label="Top Starred Members",
+                    value="members",
+                    description="Members with the most star reactions received",
+                    emoji="⭐",
+                    default=(self.view_mode == "members"),
+                ),
+                discord.SelectOption(
+                    label="Most Starred Messages",
+                    value="messages",
+                    description="Top highlighted viral posts in this server",
+                    emoji="🏆",
+                    default=(self.view_mode == "messages"),
+                ),
+            ],
+            custom_id="starboard_lb_mode",
+        )
+        select_menu.callback = self._on_mode_change
+        select_row.add_item(select_menu)
+        container.add_item(select_row)
+
+        self.add_item(container)
+
+    async def render_current_card(self) -> io.BytesIO:
+        async def fetch_avatar_and_name(uid: int) -> Tuple[Optional[bytes], str]:
+            member = self.guild.get_member(uid)
+            user = member or self.bot.get_user(uid)
+            if not user:
+                try:
+                    user = await self.bot.fetch_user(uid)
+                except Exception:
+                    user = None
+            name = user.display_name if user else f"User {uid}"
+            av_bytes = None
+            if user:
+                try:
+                    av_bytes = await user.display_avatar.with_format("png").with_size(64).read()
+                except Exception:
+                    try:
+                        av_bytes = await user.display_avatar.read()
+                    except Exception:
+                        av_bytes = None
+            return av_bytes, name
+
+        if self.view_mode == "members":
+            max_stars = max(1, self.top_members[0]["total_stars"]) if self.top_members and self.top_members[0].get("total_stars", 0) > 0 else 1
+            user_info = await asyncio.gather(*[fetch_avatar_and_name(row["author_id"]) for row in self.top_members])
+
+            entries: List[LeaderboardEntry] = []
+            for rank, (row, (av_bytes, name)) in enumerate(zip(self.top_members, user_info), start=1):
+                stars = row["total_stars"]
+                msgs = row["starred_messages"]
+                progress = min(1.0, max(0.0, stars / max_stars)) if max_stars > 0 else 0.0
+
+                entries.append(
+                    LeaderboardEntry(
+                        rank=rank,
+                        name=name,
+                        avatar_bytes=av_bytes,
+                        primary_metric=f"⭐ {stars:,} stars",
+                        secondary_metric=f"{msgs} message(s)",
+                        progress=progress,
+                        is_caller=(row["author_id"] == self.author_id),
+                    )
+                )
+
+            caller_rank_idx = None
+            for idx, r in enumerate(self.top_members, start=1):
+                if r["author_id"] == self.author_id:
+                    caller_rank_idx = idx
+                    break
+            caller_str = f"Your Position: #{caller_rank_idx} on Top Authors" if caller_rank_idx else "Your Position: Unranked"
+
+            return await self.image_gen.generate_leaderboard_card(
+                title=f"{self.guild.name}",
+                subtitle="Starboard Top Starred Members",
+                entries=entries,
+                badge_text="TOP AUTHORS",
+                caller_rank_text=caller_str,
+                guild_name=self.guild.name,
+                accent_color="#FFD700",
+            )
+        else:
+            max_stars = max(1, self.top_messages[0]["star_count"]) if self.top_messages and self.top_messages[0].get("star_count", 0) > 0 else 1
+            user_info = await asyncio.gather(*[fetch_avatar_and_name(row["author_id"]) for row in self.top_messages])
+
+            entries: List[LeaderboardEntry] = []
+            for rank, (row, (av_bytes, name)) in enumerate(zip(self.top_messages, user_info), start=1):
+                stars = row["star_count"]
+                progress = min(1.0, max(0.0, stars / max_stars)) if max_stars > 0 else 0.0
+
+                entries.append(
+                    LeaderboardEntry(
+                        rank=rank,
+                        name=name,
+                        avatar_bytes=av_bytes,
+                        primary_metric=f"⭐ {stars:,} stars",
+                        secondary_metric=f"Message ID: {row['message_id']}",
+                        progress=progress,
+                        is_caller=(row["author_id"] == self.author_id),
+                    )
+                )
+
+            return await self.image_gen.generate_leaderboard_card(
+                title=f"{self.guild.name}",
+                subtitle="Starboard Top Viral Messages",
+                entries=entries,
+                badge_text="VIRAL POSTS",
+                caller_rank_text=f"Total Stars in Server: {self.stats.get('total_stars', 0):,}",
+                guild_name=self.guild.name,
+                accent_color="#FFD700",
+            )
+
+    async def _on_mode_change(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("You cannot control this leaderboard view.", ephemeral=True)
+            return
+        values = interaction.data.get("values", [])
+        if values and values[0] != self.view_mode:
+            self.view_mode = values[0]
+            await interaction.response.defer()
+            self._build_layout()
+            buf = await self.render_current_card()
+            file = discord.File(buf, filename="starboard_leaderboard.png")
+            await interaction.edit_original_response(attachments=[file], view=self)
+        else:
+            await interaction.response.defer()
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("This leaderboard view is for the command caller.", ephemeral=True)
+            return False
+        return True
+
+
     @app_commands.command(name="leaderboard", description="View the most-starred members and messages")
     @require_bot_in_guild()
     @command_cooldown(1, 3.0)
@@ -339,75 +640,20 @@ class Starboard(commands.GroupCog, name="starboard", description="Dexel Starboar
 
         stats = await db.get_starboard_stats(guild.id)
         top_members = await db.get_starboard_leaderboard(guild.id, limit=10)
-        top_messages = await db.get_starboard_top_messages(guild.id, limit=3)
+        top_messages = await db.get_starboard_top_messages(guild.id, limit=10)
 
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-
-        header_text = f"### ⭐ Starboard Leaderboard — {guild.name}\n*The messages your community celebrated most*"
-        if guild.icon:
-            container.add_item(
-                discord.ui.Section(
-                    discord.ui.TextDisplay(header_text),
-                    accessory=discord.ui.Thumbnail(guild.icon.url),
-                )
-            )
-        else:
-            container.add_item(discord.ui.TextDisplay(header_text))
-        container.add_item(discord.ui.Separator(visible=True))
-
-        if stats["starred_messages"] == 0:
-            container.add_item(
-                discord.ui.TextDisplay(
-                    "No messages have reached the starboard yet.\n\n"
-                    f"{EMOJI_REPLY} React with the star emoji on great messages to see them here!"
-                )
-            )
-            board_view = ModernV2LayoutView()
-            board_view.add_item(container)
-            await interaction.followup.send(view=board_view)
-            return
-
-        stats_text = (
-            f"**Server Starboard Stats**\n"
-            f"{EMOJI_REPLYCONT} **Starred Messages**: `{stats['starred_messages']:,}`\n"
-            f"{EMOJI_REPLYCONT} **Total Stars Awarded**: `{stats['total_stars']:,}`\n"
-            f"{EMOJI_REPLY} **Unique Starred Authors**: `{stats['unique_authors']:,}`"
+        view = StarboardLeaderboardView(
+            bot=self.bot,
+            guild=guild,
+            author_id=interaction.user.id,
+            top_members=top_members,
+            top_messages=top_messages,
+            stats=stats,
+            view_mode="members",
         )
-        container.add_item(discord.ui.TextDisplay(stats_text))
-        container.add_item(discord.ui.Separator(visible=True))
-
-        member_lines = []
-        for rank, row in enumerate(top_members):
-            medal = MEDAL_EMOJIS[rank] if rank < len(MEDAL_EMOJIS) else f"`#{rank + 1}`"
-            prefix = EMOJI_REPLY if rank == len(top_members) - 1 else EMOJI_REPLYCONT
-            member_lines.append(
-                f"{prefix} {medal} <@{row['author_id']}> — **{row['total_stars']:,}** stars "
-                f"across `{row['starred_messages']}` message(s)"
-            )
-        container.add_item(
-            discord.ui.TextDisplay("**Top Starred Members**\n" + "\n".join(member_lines))
-        )
-
-        if top_messages:
-            container.add_item(discord.ui.Separator(visible=True))
-            message_lines = []
-            for rank, row in enumerate(top_messages):
-                medal = MEDAL_EMOJIS[rank] if rank < len(MEDAL_EMOJIS) else f"`#{rank + 1}`"
-                jump_url = f"https://discord.com/channels/{guild.id}/{row['channel_id']}/{row['message_id']}"
-                message_lines.append(
-                    f"{EMOJI_REPLYCONT if rank < len(top_messages) - 1 else EMOJI_REPLY} {medal} "
-                    f"<@{row['author_id']}> — **{row['star_count']:,}** stars — [View message]({jump_url})"
-                )
-            container.add_item(
-                discord.ui.TextDisplay("**Top Starred Messages**\n" + "\n".join(message_lines))
-            )
-
-        container.add_item(discord.ui.Separator(visible=True))
-        container.add_item(discord.ui.TextDisplay("-# Configure with /starboard config • Updated in real time"))
-
-        board_view = ModernV2LayoutView()
-        board_view.add_item(container)
-        await interaction.followup.send(view=board_view)
+        buf = await view.render_current_card()
+        file = discord.File(buf, filename="starboard_leaderboard.png")
+        await interaction.followup.send(file=file, view=view)
 
 
 async def setup(bot: commands.Bot) -> None:

@@ -211,6 +211,8 @@ COMMANDS: Dict[str, dict] = {
             ("`usage`", "View your daily AI token usage progress and remaining quota."),
             ("`setup [channel] [pre_prompt]`", "Configure designated AI chat channel and custom system prompt."),
             ("`reset`", "Clear and reset AI conversation history for the current channel or DM."),
+            ("`keys`", "Open BYOK Key Studio to configure your personal OpenAI / Gemini / OpenRouter keys."),
+            ("`models`", "Inspect available LLM models, providers, and token rates."),
         ],
         "permissions": "Manage Guild (setup only)",
         "notes": "Includes a daily token quota; limits are defined in hyperparams.py.",
@@ -279,6 +281,30 @@ COMMANDS: Dict[str, dict] = {
         "permissions": "None",
         "notes": "Server administrators can use the interactive modal button to set or update custom server guidelines and info.",
     },
+    "getstarted": {
+        "category": "Server",
+        "name": "/getstarted",
+        "description": "Interactive setup launchpad, live server audit checklist, and member quickstart tour.",
+        "usage": "/getstarted",
+        "parameters": None,
+        "subcommands": None,
+        "permissions": "None",
+        "notes": "Admin checklist audits AutoLog, Welcomer, Leveling, Starboard, AI, Tickets, Feeds, and Counting.",
+    },
+    "invites": {
+        "category": "Server",
+        "name": "/invites",
+        "description": "Track server invites, member balances, growth timelines, and graphic leaderboards.",
+        "usage": "/invites <subcommand>",
+        "parameters": None,
+        "subcommands": [
+            ("`balance [user]`", "Check total, real, leave, and fake invites for a user."),
+            ("`leaderboard`", "View server top inviter rankings with Pillow graphic leaderboard."),
+            ("`graph [days]`", "Render member growth and join timeline graph."),
+        ],
+        "permissions": "None",
+        "notes": "Tracks vanity invites, regular invites, and member leaves.",
+    },
 
     # --- Games ---
     "counting": {
@@ -290,12 +316,230 @@ COMMANDS: Dict[str, dict] = {
         "subcommands": [
             ("`setup <channel>`", "Set the designated channel where the counting game runs."),
             ("`reset`", "Reset the current count back to 0."),
+            ("`stats`", "View server counting statistics, current count, and high score records."),
+            ("`disable`", "Disable counting game in the server."),
         ],
         "permissions": "Manage Guild",
         "notes": "Supports safe math evaluation (+, -, *, /). Prevents consecutive counting by the same member.",
     },
 
+    # --- Music ---
+    "play": {
+        "category": "Music",
+        "name": "/play",
+        "description": "Search and play a song or playlist from YouTube, Spotify, SoundCloud, etc.",
+        "usage": "/play <query>",
+        "parameters": [("`query`", "Required", "Song name, URL, or playlist link.")],
+        "subcommands": None,
+        "permissions": "None",
+        "notes": "Powered by Lavalink v4. Connects to your current voice channel.",
+    },
+    "queue": {
+        "category": "Music",
+        "name": "/queue",
+        "description": "View upcoming tracks in the server music queue with pagination.",
+        "usage": "/queue [page]",
+        "parameters": [("`page`", "Optional", "Queue page number to view.")],
+        "subcommands": None,
+        "permissions": "None",
+        "notes": "Shows currently playing song, queue length, and total duration.",
+    },
+    "nowplaying": {
+        "category": "Music",
+        "name": "/nowplaying",
+        "description": "Display the currently playing song with interactive player control buttons.",
+        "usage": "/nowplaying",
+        "parameters": None,
+        "subcommands": None,
+        "permissions": "None",
+        "notes": "Interactive controls: Pause/Resume, Skip, Loop, Shuffle, and Stop.",
+    },
+    "pause": {
+        "category": "Music",
+        "name": "/pause",
+        "description": "Pause current music playback.",
+        "usage": "/pause",
+        "parameters": None,
+        "subcommands": None,
+        "permissions": "None",
+        "notes": None,
+    },
+    "resume": {
+        "category": "Music",
+        "name": "/resume",
+        "description": "Resume paused music playback.",
+        "usage": "/resume",
+        "parameters": None,
+        "subcommands": None,
+        "permissions": "None",
+        "notes": None,
+    },
+    "skip": {
+        "category": "Music",
+        "name": "/skip",
+        "description": "Vote or force-skip the currently playing song.",
+        "usage": "/skip",
+        "parameters": None,
+        "subcommands": None,
+        "permissions": "None",
+        "notes": None,
+    },
+    "stop": {
+        "category": "Music",
+        "name": "/stop",
+        "description": "Stop playback, clear the queue, and reset the music player.",
+        "usage": "/stop",
+        "parameters": None,
+        "subcommands": None,
+        "permissions": "None",
+        "notes": None,
+    },
+    "volume": {
+        "category": "Music",
+        "name": "/volume",
+        "description": "Adjust the music player volume level (0 to 150%).",
+        "usage": "/volume <level>",
+        "parameters": [("`level`", "Required", "Volume percentage (0-150).")],
+        "subcommands": None,
+        "permissions": "None",
+        "notes": None,
+    },
+    "shuffle": {
+        "category": "Music",
+        "name": "/shuffle",
+        "description": "Randomize the order of songs currently in the queue.",
+        "usage": "/shuffle",
+        "parameters": None,
+        "subcommands": None,
+        "permissions": "None",
+        "notes": None,
+    },
+    "loop": {
+        "category": "Music",
+        "name": "/loop",
+        "description": "Set track or queue loop mode.",
+        "usage": "/loop <mode>",
+        "parameters": [("`mode`", "Required", "Loop mode: off, track, or queue.")],
+        "subcommands": None,
+        "permissions": "None",
+        "notes": None,
+    },
+    "seek": {
+        "category": "Music",
+        "name": "/seek",
+        "description": "Jump to a specific timestamp in the current song.",
+        "usage": "/seek <position>",
+        "parameters": [("`position`", "Required", "Timestamp like 1:30 or seconds like 90.")],
+        "subcommands": None,
+        "permissions": "None",
+        "notes": None,
+    },
+    "leave": {
+        "category": "Music",
+        "name": "/leave",
+        "description": "Disconnect the bot from the voice channel.",
+        "usage": "/leave",
+        "parameters": None,
+        "subcommands": None,
+        "permissions": "None",
+        "notes": None,
+    },
+
     # --- Utility & Feeds ---
+    "starboard": {
+        "category": "Utility",
+        "name": "/starboard",
+        "description": "Community reaction highlights showcase and star leaderboards.",
+        "usage": "/starboard <subcommand>",
+        "parameters": None,
+        "subcommands": [
+            ("`config`", "Open interactive Starboard Control Panel (channel, threshold, emoji, self-star)."),
+            ("`leaderboard`", "View top starred messages and members in the server."),
+        ],
+        "permissions": "Manage Guild (config subcommand only)",
+        "notes": "Automatically highlights community-favorited messages into a designated showcase channel.",
+    },
+    "afk": {
+        "category": "Utility",
+        "name": "/afk",
+        "description": "Set your AFK status with an optional message and scope (Server or Global).",
+        "usage": "/afk [reason] [scope]",
+        "parameters": [
+            ("`reason`", "Optional", "AFK reason or note to display when mentioned."),
+            ("`scope`", "Optional", "Scope: server (current server only) or global (all servers)."),
+        ],
+        "subcommands": None,
+        "permissions": "None",
+        "notes": "Logs mentions and messages while away and delivers an inbox summary upon return.",
+    },
+    "afkclear": {
+        "category": "Utility",
+        "name": "/afkclear",
+        "description": "Manually clear your active AFK status without sending a chat message.",
+        "usage": "/afkclear",
+        "parameters": None,
+        "subcommands": None,
+        "permissions": "None",
+        "notes": None,
+    },
+    "afkconfig": {
+        "category": "Utility",
+        "name": "/afkconfig",
+        "description": "Interactive control panel for server AFK settings (nickname prefixes, inbox notifications).",
+        "usage": "/afkconfig",
+        "parameters": None,
+        "subcommands": None,
+        "permissions": "Manage Guild",
+        "notes": None,
+    },
+    "afkstatus": {
+        "category": "Utility",
+        "name": "/afkstatus",
+        "description": "Check whether you or another member is currently AFK.",
+        "usage": "/afkstatus [user]",
+        "parameters": [("`user`", "Optional", "Target member to check.")],
+        "subcommands": None,
+        "permissions": "None",
+        "notes": None,
+    },
+    "afklist": {
+        "category": "Utility",
+        "name": "/afklist",
+        "description": "View all members currently marked AFK in this server.",
+        "usage": "/afklist",
+        "parameters": None,
+        "subcommands": None,
+        "permissions": "None",
+        "notes": None,
+    },
+    "translate": {
+        "category": "Utility",
+        "name": "/translate",
+        "description": "Translate text into any supported target language using Google Translate.",
+        "usage": "/translate <text> [target_language]",
+        "parameters": [
+            ("`text`", "Required", "Text content to translate."),
+            ("`target_language`", "Optional", "Target language name or code (default: English)."),
+        ],
+        "subcommands": None,
+        "permissions": "None",
+        "notes": "Also available by right-clicking any message -> Apps -> Translate to English.",
+    },
+    "remind": {
+        "category": "Utility",
+        "name": "/remind",
+        "description": "Create and manage personal reminders with natural language scheduling.",
+        "usage": "/remind <subcommand>",
+        "parameters": None,
+        "subcommands": [
+            ("`create <when> <what>`", "Set a reminder (e.g. `in 2 hours call John`, `tomorrow at 9am`)."),
+            ("`list`", "View your active scheduled reminders with interactive snooze and cancel buttons."),
+            ("`cancel <id>`", "Cancel a specific pending reminder."),
+            ("`clear`", "Clear all your pending reminders."),
+        ],
+        "permissions": "None",
+        "notes": "Supports natural language parsing and localized timezones from /settings.",
+    },
     "feed": {
         "category": "Utility",
         "name": "/feed",
@@ -380,12 +624,12 @@ COMMANDS: Dict[str, dict] = {
     "about": {
         "category": "Bot",
         "name": "/about",
-        "description": "Shows information about Dexel: invite links, partners, support server, owner, latency, uptime, and database pool status.",
+        "description": "Shows information about Dexel: latency, uptime, servers, users, database pool status, and owner controls.",
         "usage": "/about",
         "parameters": None,
         "subcommands": None,
         "permissions": "None",
-        "notes": "Includes interactive metric refresh and official partners button.",
+        "notes": "Includes interactive metric refresh and owner security controls.",
     },
     "invite": {
         "category": "Bot",
@@ -425,13 +669,14 @@ CATEGORIES: Dict[str, Tuple[str, str]] = {
         "Welcome to Dexel! Use the category buttons above to explore all features, "
         "or run `/help <command>` for detailed parameter information.\n\n"
         "**Categories**\n"
-        f"{EMOJI_REPLYCONT} **Moderation** — AutoLog, bans, kicks, timeouts & warns\n"
+        f"{EMOJI_REPLYCONT} **Moderation** — AutoLog, dehoist, bans, kicks, timeouts & warns\n"
         f"{EMOJI_REPLYCONT} **Activity** — Member tracking, leaderboards & role tiers\n"
-        f"{EMOJI_REPLYCONT} **Giveaway** — Interactive giveaways & odds calculator\n"
-        f"{EMOJI_REPLYCONT} **AI & Research** — Gemini AI chat, image gen & papers\n"
-        f"{EMOJI_REPLYCONT} **Server** — Server statistics & greeting graphic cards\n"
-        f"{EMOJI_REPLYCONT} **Games** — Community counting minigame\n"
-        f"{EMOJI_REPLYCONT} **Utility** — Tickets, profile, feeds & LeetCode\n"
+        f"{EMOJI_REPLYCONT} **Music** — High-fidelity audio streaming & queue management\n"
+        f"{EMOJI_REPLYCONT} **AI & Research** — Gemini AI chat, BYOK, image gen & papers\n"
+        f"{EMOJI_REPLYCONT} **Giveaway** — Split or Steal giveaways & odds passports\n"
+        f"{EMOJI_REPLYCONT} **Server** — Welcomer banners, invite analytics & guidelines\n"
+        f"{EMOJI_REPLYCONT} **Games** — Community mathematical counting minigame\n"
+        f"{EMOJI_REPLYCONT} **Utility** — Starboard, AFK inbox, reminders, tickets & feeds\n"
         f"{EMOJI_REPLY} **Bot Info** — Live metrics, latency & invite links",
     ),
     "moderation": (
@@ -439,6 +684,7 @@ CATEGORIES: Dict[str, Tuple[str, str]] = {
         "Server moderation & audit tools.\n\n"
         "**Commands**\n"
         f"{EMOJI_REPLYCONT} `/autolog` — Audit logging master panel\n"
+        f"{EMOJI_REPLYCONT} `/dehoist` — Interactive nickname sanitization center\n"
         f"{EMOJI_REPLYCONT} `/nuke` — Reset and clone channel to wipe messages\n"
         f"{EMOJI_REPLYCONT} `/slowmode` — Channel slowmode configuration\n"
         f"{EMOJI_REPLYCONT} `/warn` — Issue formal member warning\n"
@@ -459,6 +705,22 @@ CATEGORIES: Dict[str, Tuple[str, str]] = {
         f"{EMOJI_REPLYCONT} `/activity graph` — Visual activity trend graph\n"
         f"{EMOJI_REPLY} `/activity config` — Tracking toggles & rate limits",
     ),
+    "music": (
+        "Music",
+        "High-fidelity music streaming powered by Lavalink v4.\n\n"
+        "**Commands**\n"
+        f"{EMOJI_REPLYCONT} `/play` — Stream music from YouTube, Spotify, SoundCloud\n"
+        f"{EMOJI_REPLYCONT} `/queue` — View track queue and upcoming songs\n"
+        f"{EMOJI_REPLYCONT} `/nowplaying` — Interactive player card with controls\n"
+        f"{EMOJI_REPLYCONT} `/pause` & `/resume` — Pause or resume track playback\n"
+        f"{EMOJI_REPLYCONT} `/skip` — Vote or force-skip the current track\n"
+        f"{EMOJI_REPLYCONT} `/stop` — Stop playback and clear the queue\n"
+        f"{EMOJI_REPLYCONT} `/volume` — Adjust music playback volume (0-150%)\n"
+        f"{EMOJI_REPLYCONT} `/shuffle` — Randomize songs in queue\n"
+        f"{EMOJI_REPLYCONT} `/loop` — Set repeat mode (off, track, queue)\n"
+        f"{EMOJI_REPLYCONT} `/seek` — Jump to specific timestamp in song\n"
+        f"{EMOJI_REPLY} `/leave` — Disconnect bot from voice channel",
+    ),
     "giveaway": (
         "Giveaway",
         "Interactive giveaway management system.\n\n"
@@ -475,9 +737,11 @@ CATEGORIES: Dict[str, Tuple[str, str]] = {
     ),
     "ai": (
         "AI & Research",
-        "AI powered by Google Gemini & research tools.\n\n"
+        "AI powered by Google Gemini, BYOK key studio & research tools.\n\n"
         "**Commands**\n"
         f"{EMOJI_REPLYCONT} `/ai chat` — Direct prompt chat with Dexel AI\n"
+        f"{EMOJI_REPLYCONT} `/ai keys` — Open BYOK Key Studio for custom API keys\n"
+        f"{EMOJI_REPLYCONT} `/ai models` — View model registry and rates\n"
         f"{EMOJI_REPLYCONT} `/ai usage` — View daily token quota tracker\n"
         f"{EMOJI_REPLYCONT} `/ai setup` — Interactive AI Control Center\n"
         f"{EMOJI_REPLYCONT} `/ai reset` — Clear channel conversation context\n"
@@ -487,9 +751,13 @@ CATEGORIES: Dict[str, Tuple[str, str]] = {
     ),
     "server": (
         "Server",
-        "Server customization & overview tools.\n\n"
+        "Server customization, invite analytics & onboarding tools.\n\n"
         "**Commands**\n"
-        f"{EMOJI_REPLYCONT} `/greeting` — Custom welcome/goodbye graphics\n"
+        f"{EMOJI_REPLYCONT} `/getstarted` — Server setup checklist & audit\n"
+        f"{EMOJI_REPLYCONT} `/greeting` — Custom welcome/goodbye graphic banners\n"
+        f"{EMOJI_REPLYCONT} `/invites balance` — Check real and fake invites\n"
+        f"{EMOJI_REPLYCONT} `/invites leaderboard` — Inviter leaderboard\n"
+        f"{EMOJI_REPLYCONT} `/invites graph` — Server member growth timeline\n"
         f"{EMOJI_REPLY} `/server` — Server statistics & custom overview",
     ),
     "games": (
@@ -497,19 +765,24 @@ CATEGORIES: Dict[str, Tuple[str, str]] = {
         "Interactive community server games.\n\n"
         "**Commands**\n"
         f"{EMOJI_REPLYCONT} `/counting setup` — Configure counting game channel\n"
-        f"{EMOJI_REPLY} `/counting reset` — Reset count back to 0",
+        f"{EMOJI_REPLYCONT} `/counting stats` — High score records & statistics\n"
+        f"{EMOJI_REPLYCONT} `/counting reset` — Reset count back to 0\n"
+        f"{EMOJI_REPLY} `/counting disable` — Disable counting in channel",
     ),
     "utility": (
         "Utility",
-        "Feeds, profile, tickets, and utility tools.\n\n"
+        "Feeds, starboard, AFK inbox, reminders, tickets, and profile.\n\n"
         "**Commands**\n"
-        f"{EMOJI_REPLYCONT} `/feed config` — Automated content feeds control panel\n"
-        f"{EMOJI_REPLYCONT} `/ticket config` — Setup support ticket panel\n"
-        f"{EMOJI_REPLYCONT} `/ticket close` — Close ticket with AI summary\n"
+        f"{EMOJI_REPLYCONT} `/starboard config` — Reaction showcase panel\n"
+        f"{EMOJI_REPLYCONT} `/afk` — Multi-scope AFK status with inbox delivery\n"
+        f"{EMOJI_REPLYCONT} `/translate` — Instant text & context translation\n"
+        f"{EMOJI_REPLYCONT} `/remind create` — Natural language reminders\n"
+        f"{EMOJI_REPLYCONT} `/feed config` — Automated RSS/YouTube feeds\n"
+        f"{EMOJI_REPLYCONT} `/ticket config` — Support ticket panel setup\n"
         f"{EMOJI_REPLYCONT} `/profile` — Interactive multi-tab profile card\n"
         f"{EMOJI_REPLYCONT} `/setabout` — Set custom profile biography\n"
         f"{EMOJI_REPLYCONT} `/leetcode` — LeetCode profile statistics\n"
-        f"{EMOJI_REPLY} `/settings` — Notification & alert preferences",
+        f"{EMOJI_REPLY} `/settings` — Timezone & alert preferences",
     ),
     "bot": (
         "Bot Info",
@@ -549,10 +822,11 @@ class HelpLayoutView(discord.ui.LayoutView):
             ("home", "Home"),
             ("moderation", "Moderation"),
             ("activity", "Activity"),
-            ("giveaway", "Giveaway"),
+            ("music", "Music"),
             ("ai", "AI"),
         ]
         cats_row2 = [
+            ("giveaway", "Giveaway"),
             ("server", "Server"),
             ("games", "Games"),
             ("utility", "Utility"),
