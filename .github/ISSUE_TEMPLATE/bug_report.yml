@@ -1,0 +1,86 @@
+name: Bug Report
+description: File a bug report to help us improve Dexel Base
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for taking the time to report a bug! Please ensure you have checked existing issues before filing a duplicate.
+        If this is a security vulnerability, please refer to our [Security Policy](https://github.com/theadityasinghal/dexel-base/blob/main/SECURITY.md) instead of creating a public issue.
+  - type: textarea
+    id: description
+    attributes:
+      label: Bug Description
+      description: A clear and concise description of what the bug is.
+      placeholder: What happened?
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      description: Which part of Dexel Base is affected?
+      options:
+        - "AI Agent & Tools (utils/agent/, cogs/ai/)"
+        - "Music System (Lavalink / cogs/utility/)"
+        - "Moderation & Audit Logs (cogs/moderation/)"
+        - "Tickets & FAQ Knowledge Base (cogs/utility/)"
+        - "Starboard (cogs/utility/)"
+        - "Giveaways (cogs/utility/)"
+        - "Activity & Levels (cogs/server/)"
+        - "Games (cogs/games/)"
+        - "Server & Utility (AFK, Reminders, Feeds, etc.)"
+        - "Database & Migrations (utils/db/)"
+        - "UI & Components V2 (utils/ui.py)"
+        - "Core Bot Startup / Sync (bot.py, config.py)"
+        - "Other"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Provide clear, step-by-step instructions to reproduce the issue.
+      placeholder: |
+        1. Run slash command '/...'
+        2. Click button '...'
+        3. See error traceback in console
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: A clear and concise description of what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Traceback
+      description: Paste any console traceback or Discord error logs (surrounded by code blocks).
+      render: shell
+    validations:
+      required: false
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment Details
+      description: Provide your execution environment details.
+      value: |
+        - Python version: 
+        - discord.py version: 
+        - PostgreSQL version: 
+        - Operating System: 
+    validations:
+      required: true
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Confirmation
+      options:
+        - label: I have searched open and closed issues and confirmed this is not a duplicate.
+          required: true
+        - label: I confirm this issue does not expose secret tokens, passwords, or API keys.
+          required: true

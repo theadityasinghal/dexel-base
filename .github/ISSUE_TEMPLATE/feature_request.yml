@@ -1,0 +1,66 @@
+name: Feature Request
+description: Suggest an idea, command, or enhancement for Dexel Base
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for suggesting an enhancement! Please explain your use case and how it benefits Dexel Base users and self-hosters.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: Is your feature request related to a problem or limitation? Please describe clearly.
+      placeholder: I am always frustrated when...
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution / Feature
+      description: Describe the solution or new feature you would like to see implemented.
+      placeholder: Add a slash command '/...' or a dashboard button that...
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Relevant Area
+      description: Which part of the bot does this feature touch?
+      options:
+        - "AI Agent & Tools (utils/agent/, cogs/ai/)"
+        - "Music System (Lavalink / cogs/utility/)"
+        - "Moderation & Audit Logs (cogs/moderation/)"
+        - "Tickets & FAQ Knowledge Base (cogs/utility/)"
+        - "Starboard (cogs/utility/)"
+        - "Giveaways (cogs/utility/)"
+        - "Activity & Levels (cogs/server/)"
+        - "Games (cogs/games/)"
+        - "Server & Utility (AFK, Reminders, Feeds, etc.)"
+        - "Database & Migrations (utils/db/)"
+        - "UI & Components V2 (utils/ui.py)"
+        - "Other"
+    validations:
+      required: true
+  - type: textarea
+    id: ui_considerations
+    attributes:
+      label: UI / UX Considerations
+      description: If this feature adds or alters interactive surfaces, describe how it fits into the Components V2 design system (e.g. ActionRows, Buttons, Selects, Modals).
+    validations:
+      required: false
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Describe any alternative solutions or features you considered.
+    validations:
+      required: false
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Confirmation
+      options:
+        - label: I have searched open feature requests to confirm this has not been proposed before.
+          required: true

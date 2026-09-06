@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Reporting
+    url: https://github.com/theadityasinghal/dexel-base/security/advisories
+    about: Please report security vulnerabilities privately via GitHub Security Advisories or email.
+  - name: Questions & General Discussions
+    url: https://github.com/theadityasinghal/dexel-base/discussions
+    about: Ask questions, get help with self-hosting, or share ideas with the community.

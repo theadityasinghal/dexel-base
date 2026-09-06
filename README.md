@@ -183,9 +183,12 @@ Without `GOOGLE_LLM_API` the bot still runs. Every AI surface degrades gracefull
 - **`CommandSyncFailure` at startup:** Discord caps command names at 32 chars and descriptions at 100. If you added or edited a command, check its decorators.
 - **`403 Forbidden ... error log channel`:** the bot lost access to a configured log channel. Unset the corresponding `*_CHANNEL_ID` or restore its access.
 
-## Contributing & conventions
+## Contributing & community
 
-See [`AGENTS.md`](AGENTS.md) for the working conventions (cog structure, Components V2 rules, database patterns, startup gotchas), written for AI coding agents and humans alike. There is no formal test suite; the minimum verification bar for any change is `python3 -m py_compile` on touched files plus a startup simulation (load every cog into a throwaway `commands.Bot` and walk the command tree).
+Contributions are welcome! Please read our [`CONTRIBUTING.md`](CONTRIBUTING.md) guidelines and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) before getting started. Security vulnerabilities should be reported according to [`SECURITY.md`](SECURITY.md).
+
+For in-depth architectural conventions (cog structure, Components V2 rules, database patterns, startup gotchas), refer to [`AGENTS.md`](AGENTS.md).
+
 
 ## License
 
