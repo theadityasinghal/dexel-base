@@ -72,13 +72,16 @@ class TranslateResultView(ModernV2LayoutView):
             except Exception:
                 pass
 
-        if len(translated_text) > 3900:
-            translated_text = translated_text[:3890] + "..."
+        footer_text = f"-# Original ({self.result.source_lang_code}): \"{orig_clean}\""
+        # A V2 message holds at most 4000 characters of text: the translation gets what the rest leaves.
+        used = sum(len(i.content) for i in container.walk_children() if isinstance(i, discord.ui.TextDisplay))
+        room = max(100, 3950 - used - len(footer_text))
+        if len(translated_text) > room:
+            translated_text = translated_text[: room - 3] + "..."
 
         container.add_item(discord.ui.TextDisplay(translated_text))
         container.add_item(discord.ui.Separator(visible=True))
 
-        footer_text = f"-# Original ({self.result.source_lang_code}): \"{orig_clean}\""
         container.add_item(discord.ui.TextDisplay(footer_text))
 
         # Popular translation target options (max 25 options)

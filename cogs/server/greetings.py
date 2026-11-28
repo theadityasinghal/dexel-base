@@ -156,8 +156,10 @@ def build_greeting_view(cfg: Dict[str, Any], side: str, placeholders: Dict[str, 
     Every part is optional; the card is never empty (it falls back to the default message line)."""
     text = _part(cfg, side, "text", placeholders, 2000)
     title = _part(cfg, side, "title", placeholders, 256)
-    body = _part(cfg, side, "description", placeholders, 3000)
     footer = _part(cfg, side, "footer", placeholders, 500)
+    # A V2 message holds at most 4000 characters of text in total: the body gets what the other parts leave.
+    body_room = max(0, 3900 - len(text) - len(title) - len(footer))
+    body = _part(cfg, side, "description", placeholders, min(3000, body_room))
     if not (text or title or body or picture):
         text = apply_placeholders(DEFAULT_TEXT[side], placeholders)
     container = discord.ui.Container()
@@ -211,8 +213,9 @@ async def send_greeting(target: Any, member: Any, cfg: Dict[str, Any], side: str
     The listeners and the panel's Test buttons both use it, so a test looks exactly like the real thing."""
     file = await greeting_picture(cfg, side, member, avatar)
     view = build_greeting_view(cfg, side, placeholders, file.filename if file else None, test=test)
-    mentions = discord.AllowedMentions.none() if test else discord.AllowedMentions(everyone=False, roles=False,
-                                                                                    users=True)
+    # Only the member the card is about can be pinged: names and other placeholders are member-written text.
+    mentions = discord.AllowedMentions.none() if test else discord.AllowedMentions(
+        everyone=False, roles=False, users=[member] if getattr(member, "id", None) else False)
     kwargs: Dict[str, Any] = {"view": view, "allowed_mentions": mentions}
     if file:
         kwargs["file"] = file

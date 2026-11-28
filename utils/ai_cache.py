@@ -144,6 +144,16 @@ class AICacheManager:
 
         return usage_info
 
+    async def over_daily_limit(self, db: Any, user_id: int) -> bool:
+        """True when the user's daily AI allowance (plus any extra tokens) is used up. False when unknown."""
+        if db is None:
+            return False
+        try:
+            usage = await self.get_daily_token_usage(db, user_id)
+        except Exception:
+            return False
+        return usage.get("tokens_used", 0) >= usage.get("max_limit", 0) and usage.get("purchased_tokens", 0) <= 0
+
     def record_token_consumption(self, db: Any, user_id: int, tokens: int) -> int:
         """
         Updates in-memory token counter immediately (0ms) and launches a background

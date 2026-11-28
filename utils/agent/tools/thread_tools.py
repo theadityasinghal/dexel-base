@@ -3,6 +3,7 @@ from typing import Dict, Any, Optional, Union
 import discord
 from utils.agent.registry import registry
 from utils.agent.context import ToolContext
+from utils.agent.tools.discord_tools import caller_cannot_read
 from utils.agent.tools.discord_tools import resolve_guild_member
 from utils.agent.tools.moderation_tools import BatchActionPlanView
 
@@ -335,9 +336,13 @@ async def list_guild_threads(
         target_channel = ctx.guild.get_channel(channel_id)
         if not target_channel:
             return {"error": f"Channel ID {channel_id} was not found in this server."}
+        denied = caller_cannot_read(ctx, target_channel)
+        if denied:
+            return {"error": denied}
 
         # Active threads in this channel
-        channel_threads = [t for t in ctx.guild.threads if t.parent_id == target_channel.id]
+        channel_threads = [t for t in ctx.guild.threads
+                           if t.parent_id == target_channel.id and not caller_cannot_read(ctx, t)]
         for t in channel_threads:
             threads_data.append({
                 "id": t.id,
@@ -375,6 +380,8 @@ async def list_guild_threads(
 
     # All active server threads
     for t in ctx.guild.threads:
+        if caller_cannot_read(ctx, t):
+            continue  # private threads and threads in hidden channels stay hidden
         parent_name = t.parent.name if t.parent else "Unknown"
         threads_data.append({
             "id": t.id,

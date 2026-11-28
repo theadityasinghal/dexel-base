@@ -7,6 +7,7 @@ import discord
 from discord import app_commands
 
 from config import config
+import hyperparams
 
 logger = logging.getLogger("dexel.rate_limiter")
 
@@ -20,10 +21,13 @@ class GlobalRateLimited(app_commands.CheckFailure):
 
 
 class AIRateLimited(app_commands.CheckFailure):
-    """Raised when the global bot-wide AI request quota is reached (30 requests/minute)."""
+    """Raised when the bot-wide AI request quota (hyperparams.AI_REQUESTS_PER_MINUTE) is reached."""
     def __init__(self, retry_after: float) -> None:
         self.retry_after = max(0.1, retry_after)
-        super().__init__(f"Global AI rate limit reached (30 req/min). Retry after {self.retry_after:.1f}s.")
+        super().__init__(
+            f"Global AI rate limit reached ({hyperparams.AI_REQUESTS_PER_MINUTE} req/min). "
+            f"Retry after {self.retry_after:.1f}s."
+        )
 
 
 class UserBlacklisted(app_commands.CheckFailure):
@@ -48,13 +52,13 @@ class GlobalRateLimiter:
 
     def __init__(self, bot: discord.Client) -> None:
         self.bot = bot
-        self.user_burst_limit = 5         # max 5 commands per 10s per user
-        self.user_window_seconds = 10.0
-        self.guild_burst_limit = 25       # max 25 commands per 10s per guild
-        self.guild_window_seconds = 10.0
+        self.user_burst_limit = hyperparams.USER_COMMANDS_PER_WINDOW
+        self.user_window_seconds = hyperparams.USER_WINDOW_SECONDS
+        self.guild_burst_limit = hyperparams.GUILD_COMMANDS_PER_WINDOW
+        self.guild_window_seconds = hyperparams.GUILD_WINDOW_SECONDS
 
-        # Global AI Rate Limits: max 30 requests / 60 seconds across the entire bot
-        self.ai_global_limit = 30
+        # Bot-wide AI requests per minute
+        self.ai_global_limit = hyperparams.AI_REQUESTS_PER_MINUTE
         self.ai_global_window = 60.0
         self._ai_timestamps: List[float] = []
 

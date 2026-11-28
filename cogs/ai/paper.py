@@ -97,6 +97,20 @@ class PaperAskModal(discord.ui.Modal):
             f"User Question: {user_question}"
         )
 
+        if await ai_cache.over_daily_limit(interaction.client.db_manager, interaction.user.id):
+
+            _msg = "You've used today's AI allowance. It resets at midnight UTC."
+
+            if interaction.response.is_done():
+
+                await interaction.followup.send(_msg, ephemeral=True)
+
+            else:
+
+                await interaction.response.send_message(_msg, ephemeral=True)
+
+            return
+
         response, tokens = await self.llm.askllm(prompt)
         if tokens > 0 and hasattr(interaction.client, "db_manager") and interaction.client.db_manager:
             ai_cache.record_token_consumption(interaction.client.db_manager, interaction.user.id, tokens)
@@ -336,6 +350,20 @@ class PaperView(ModernV2LayoutView):
             f"{'Semantic Scholar TLDR: ' + paper.tldr if paper.tldr else ''}"
         )
 
+        if await ai_cache.over_daily_limit(interaction.client.db_manager, interaction.user.id):
+
+            _msg = "You've used today's AI allowance. It resets at midnight UTC."
+
+            if interaction.response.is_done():
+
+                await interaction.followup.send(_msg, ephemeral=True)
+
+            else:
+
+                await interaction.response.send_message(_msg, ephemeral=True)
+
+            return
+
         response, tokens = await self.llm.askllm(prompt)
         if tokens > 0 and hasattr(interaction.client, "db_manager") and interaction.client.db_manager:
             ai_cache.record_token_consumption(interaction.client.db_manager, interaction.user.id, tokens)
@@ -364,6 +392,20 @@ class PaperView(ModernV2LayoutView):
             f"{'Semantic Scholar TLDR: ' + paper.tldr if paper.tldr else ''}"
         )
 
+        if await ai_cache.over_daily_limit(interaction.client.db_manager, interaction.user.id):
+
+            _msg = "You've used today's AI allowance. It resets at midnight UTC."
+
+            if interaction.response.is_done():
+
+                await interaction.followup.send(_msg, ephemeral=True)
+
+            else:
+
+                await interaction.response.send_message(_msg, ephemeral=True)
+
+            return
+
         response, tokens = await self.llm.askllm(prompt)
         if tokens > 0 and hasattr(interaction.client, "db_manager") and interaction.client.db_manager:
             ai_cache.record_token_consumption(interaction.client.db_manager, interaction.user.id, tokens)
@@ -385,6 +427,20 @@ class PaperView(ModernV2LayoutView):
             f"Title: {paper.title}\n"
             f"Abstract: {paper.summary}"
         )
+
+        if await ai_cache.over_daily_limit(interaction.client.db_manager, interaction.user.id):
+
+            _msg = "You've used today's AI allowance. It resets at midnight UTC."
+
+            if interaction.response.is_done():
+
+                await interaction.followup.send(_msg, ephemeral=True)
+
+            else:
+
+                await interaction.response.send_message(_msg, ephemeral=True)
+
+            return
 
         response, tokens = await self.llm.askllm(prompt)
         if tokens > 0 and hasattr(interaction.client, "db_manager") and interaction.client.db_manager:

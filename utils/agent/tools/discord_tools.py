@@ -24,6 +24,19 @@ def caller_cannot_read(ctx: ToolContext, channel: Any) -> Optional[str]:
     return None
 
 
+def caller_cannot_see(ctx: ToolContext, channel: Any) -> Optional[str]:
+    """Why the member who asked can't see this channel at all (names and topics included), or None."""
+    if not ctx.guild or channel is None or not hasattr(channel, "permissions_for"):
+        return None
+    if config.OWNER_ID and getattr(ctx.author, "id", None) == config.OWNER_ID:
+        return None
+    if not isinstance(ctx.author, discord.Member):
+        return "I can't check your access to that channel right now."
+    if not channel.permissions_for(ctx.author).view_channel:
+        return "You can't see that channel."
+    return None
+
+
 async def resolve_guild_member(
     guild: Optional[discord.Guild],
     user_id_or_name: Union[int, str],
@@ -158,6 +171,9 @@ async def get_channel_info(ctx: ToolContext, channel_id: Optional[int] = None) -
     channel = ctx.guild.get_channel(target_id)
     if not channel:
         return {"error": f"Channel with ID {target_id} not found in this server."}
+    denied = caller_cannot_see(ctx, channel)
+    if denied:
+        return {"error": denied}
 
     return {
         "channel_id": channel.id,
@@ -392,6 +408,8 @@ async def list_server_channels(ctx: ToolContext) -> Dict[str, Any]:
         categories.append({"id": str(category.id), "name": category.name, "position": category.position})
 
     for channel in ctx.guild.channels:
+        if caller_cannot_see(ctx, channel):
+            continue  # only channels the member can see themselves
         if isinstance(channel, discord.TextChannel):
             text_channels.append({
                 "id": str(channel.id),

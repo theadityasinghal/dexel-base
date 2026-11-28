@@ -83,6 +83,35 @@ async def _run_calls(calls: List[Any], name_of: Callable[[Any], str], run_one: C
     return list(await asyncio.gather(*(run_one(c) for c in calls), return_exceptions=True))
 
 
+def _history_parts(user_prompt: str, images: Optional[List[Tuple[bytes, str]]]) -> List[types.Part]:
+    """The user turn as kept in channel history: text only. Image bytes stay out of history, so they aren't
+    re-sent (and re-billed) on every later turn or held in memory."""
+    text = user_prompt
+    if images:
+        text = f"[{len(images)} image(s) were attached to this message]\n{user_prompt}"
+    return [types.Part.from_text(text=text)]
+
+
+async def _server_disabled_categories(ctx: ToolContext) -> List[str]:
+    """Tool categories the server switched off in its AI settings (web search, admin, moderation)."""
+    if not getattr(ctx, "guild", None) or not getattr(ctx, "db", None):
+        return []
+    try:
+        from utils.ai_cache import ai_cache
+
+        cfg = await ai_cache.get_ai_config(ctx.db, ctx.guild.id) or {}
+    except Exception:
+        return []
+    out: List[str] = []
+    if not cfg.get("tools_web_search", True):
+        out += ["external", "research"]
+    if not cfg.get("tools_admin", True):
+        out += ["admin", "server_admin"]
+    if not cfg.get("tools_moderation", True):
+        out.append("moderation")
+    return out
+
+
 class AgentRunner:
     """Multi-turn autonomous ReAct execution engine supporting Google Gemini, OpenAI, Groq, Grok, Anthropic, and OpenRouter."""
 
@@ -366,7 +395,7 @@ class AgentRunner:
         chat_history: Optional[List[types.Content]] = None,
         images: Optional[List[Tuple[bytes, str]]] = None,
         models: Optional[List[str]] = None,
-        max_iterations: int = 8,
+        max_iterations: int = hyperparams.AGENT_MAX_ITERATIONS,
         status_callback: Optional[Callable[[Union[Dict[str, Any], str]], Coroutine]] = None,
         allowed_categories: Optional[List[str]] = None,
         allowed_subagents: Optional[List[str]] = None,
@@ -450,7 +479,7 @@ class AgentRunner:
                 final_text = final_text.strip() or "I have processed your request."
 
                 clean_history = list(chat_history) if chat_history else []
-                clean_history.append(types.Content(role="user", parts=user_parts))
+                clean_history.append(types.Content(role="user", parts=_history_parts(user_prompt, images)))
                 clean_history.append(types.Content(role="model", parts=[types.Part.from_text(text=final_text)]))
                 clean_history = self._sanitize_contents(clean_history)
                 return final_text, total_tokens, clean_history
@@ -531,7 +560,7 @@ class AgentRunner:
 
         fallback_msg = "I completed the requested actions, but reached the maximum reasoning steps before finalizing a response."
         clean_history = list(chat_history) if chat_history else []
-        clean_history.append(types.Content(role="user", parts=user_parts))
+        clean_history.append(types.Content(role="user", parts=_history_parts(user_prompt, images)))
         clean_history.append(types.Content(role="model", parts=[types.Part.from_text(text=fallback_msg)]))
         clean_history = self._sanitize_contents(clean_history)
         return fallback_msg, total_tokens, clean_history
@@ -543,7 +572,7 @@ class AgentRunner:
         system_instruction: str,
         chat_history: Optional[List[types.Content]] = None,
         images: Optional[List[Tuple[bytes, str]]] = None,
-        max_iterations: int = 8,
+        max_iterations: int = hyperparams.AGENT_MAX_ITERATIONS,
         status_callback: Optional[Callable[[Union[Dict[str, Any], str]], Coroutine]] = None,
         allowed_categories: Optional[List[str]] = None,
         allowed_subagents: Optional[List[str]] = None,
@@ -704,7 +733,7 @@ class AgentRunner:
         system_instruction: str,
         chat_history: Optional[List[types.Content]] = None,
         images: Optional[List[Tuple[bytes, str]]] = None,
-        max_iterations: int = 8,
+        max_iterations: int = hyperparams.AGENT_MAX_ITERATIONS,
         status_callback: Optional[Callable[[Union[Dict[str, Any], str]], Coroutine]] = None,
         allowed_categories: Optional[List[str]] = None,
         allowed_subagents: Optional[List[str]] = None,
@@ -862,7 +891,36 @@ class AgentRunner:
         clean_history.append(types.Content(role="model", parts=[types.Part.from_text(text=fallback_msg)]))
         return fallback_msg, total_tokens, clean_history
 
-    async def run(
+    async def run(self, ctx: ToolContext, *args: Any, disabled_categories: Optional[List[str]] = None, **kwargs: Any) -> Tuple[str, int, List[types.Content]]:
+        """Run one agent turn with the server's AI tool switches applied and tool calls limited to the tools
+        this turn was offered (a model can't call a tool by name that was filtered out).
+
+        The switches come from the server's AI config whatever the caller passes, so every path (AI channel,
+        /ai chat, DMs, plan turns, tickets, delegated specialists) obeys them."""
+        disabled = set(disabled_categories or [])
+        disabled |= set(await _server_disabled_categories(ctx))
+        allowed_categories = kwargs.get("allowed_categories")
+        allowed_subagents = kwargs.get("allowed_subagents")
+        is_orchestrator = kwargs.get("is_orchestrator")
+        if is_orchestrator is None:
+            is_orchestrator = allowed_subagents is None and allowed_categories is None
+        offered = {
+            name for name, _ in registry._eligible_tools(
+                ctx, allowed_categories, allowed_subagents, sorted(disabled) or None, is_orchestrator)
+        }
+        if ctx.extra.get("specialist_depth", 0) >= 1:
+            offered.discard("delegate_to_specialist")  # specialists don't delegate again
+        previous = ctx.extra.get("offered_tools")
+        ctx.extra["offered_tools"] = offered
+        try:
+            return await self._run(ctx, *args, disabled_categories=sorted(disabled) or None, **kwargs)
+        finally:
+            if previous is None:
+                ctx.extra.pop("offered_tools", None)
+            else:
+                ctx.extra["offered_tools"] = previous
+
+    async def _run(
         self,
         ctx: ToolContext,
         user_prompt: str,
@@ -870,7 +928,7 @@ class AgentRunner:
         chat_history: Optional[List[types.Content]] = None,
         images: Optional[List[Tuple[bytes, str]]] = None,
         models: Optional[List[str]] = None,
-        max_iterations: int = 8,
+        max_iterations: int = hyperparams.AGENT_MAX_ITERATIONS,
         status_callback: Optional[Callable[[Union[Dict[str, Any], str]], Coroutine]] = None,
         allowed_categories: Optional[List[str]] = None,
         allowed_subagents: Optional[List[str]] = None,

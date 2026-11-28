@@ -106,7 +106,7 @@ class Imagine(commands.Cog):
         if negative and negative.strip():
             params["negative"] = negative.strip()
 
-        encoded = urllib.parse.quote(clean_prompt)
+        encoded = urllib.parse.quote(clean_prompt, safe="")
         query = urllib.parse.urlencode(params)
         url = f"https://gen.pollinations.ai/image/{encoded}?{query}"
 

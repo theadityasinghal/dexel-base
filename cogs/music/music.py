@@ -1165,7 +1165,16 @@ class Music(commands.Cog):
         t0 = time.perf_counter()
 
         if q.startswith(("http://", "https://")):
-            if "jiosaavn.com/" in q:
+            # Lavalink fetches links itself, so a link must point at a public address (no internal services).
+            from urllib.parse import urlparse
+
+            from utils.network import check_url_safe
+
+            safe, _reason = await check_url_safe(q)
+            if not safe:
+                return None, "That link can't be played."
+            host = (urlparse(q).hostname or "").lower()
+            if host == "jiosaavn.com" or host.endswith(".jiosaavn.com"):
                 res = await self._load(q)
                 return (res, None) if res else (None, "That JioSaavn link could not be loaded.")
 
@@ -1363,6 +1372,14 @@ class Music(commands.Cog):
                     await interaction.followup.send(view=err, ephemeral=True)
                     return None
             elif player.channel != voice_channel:
+                listeners = [m for m in getattr(player.channel, "members", []) if not m.bot]
+                if listeners and (player.playing or player.current):
+                    err = create_v2_card_view(
+                        title="Music Is Playing Elsewhere",
+                        description=f"I'm playing in {player.channel.mention} for others. Join that channel to use music.",
+                    )
+                    await interaction.followup.send(view=err, ephemeral=True)
+                    return None
                 try:
                     await player.move_to(voice_channel)
                     await self._handle_stage_channel(interaction.guild)

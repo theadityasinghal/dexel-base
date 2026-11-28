@@ -81,6 +81,17 @@ class ImplementationPlanView(discord.ui.View):
         for item in self.children:
             item.disabled = True
 
+        # Release the channel: while a plan is "pending_review", the author's messages go to plan comments.
+        try:
+            if hasattr(self.plan, "status"):
+                self.plan.status = "expired"
+            ai_cog = self.ctx.bot.get_cog("ai") if self.ctx.bot else None
+            plans = getattr(ai_cog, "active_plans", None)
+            if plans is not None and plans.get(self.ctx.channel_id) is self.plan:
+                plans.pop(self.ctx.channel_id, None)
+        except Exception as e:
+            logger.debug(f"[ImplementationPlanView] Could not release expired plan: {e}")
+
         timeout_embed = discord.Embed(
             title="Implementation Plan Review Expired",
             description=f"Review for **{self.plan.title}** has timed out. No changes were applied.",
@@ -154,7 +165,22 @@ class ImplementationPlanView(discord.ui.View):
             ai_cog.active_plans.pop(self.ctx.channel_id, None)
 
 
-RECENT_ROLLBACK_STACKS: Dict[int, List[Dict[str, Any]]] = {}
+# channel_id -> {"items": [...], "at": monotonic time, "by": executor id}. Undo works for 15 minutes.
+RECENT_ROLLBACK_STACKS: Dict[int, Dict[str, Any]] = {}
+ROLLBACK_WINDOW_SECONDS = 15 * 60
+
+
+def take_rollback_stack(channel_id: int, user_id: int, is_admin: bool) -> Optional[List[Dict[str, Any]]]:
+    """The last executed plan's undo steps for this channel, if still fresh and the caller may undo them."""
+    import time as _time
+
+    for cid, entry in list(RECENT_ROLLBACK_STACKS.items()):
+        if _time.monotonic() - entry.get("at", 0) > ROLLBACK_WINDOW_SECONDS:
+            RECENT_ROLLBACK_STACKS.pop(cid, None)
+    entry = RECENT_ROLLBACK_STACKS.get(channel_id)
+    if not entry or (entry.get("by") != user_id and not is_admin):
+        return None
+    return entry["items"]
 
 
 class UndoActionPlanView(discord.ui.View):
@@ -415,7 +441,11 @@ class BatchActionPlanView(discord.ui.View):
                 execution_results.append(f"❌ Failed: {action.get('description', 'Action')} ({str(e)})")
 
         if executed_rollback_items:
-            RECENT_ROLLBACK_STACKS[self.ctx.channel_id] = executed_rollback_items
+            import time as _time
+
+            RECENT_ROLLBACK_STACKS[self.ctx.channel_id] = {
+                "items": executed_rollback_items, "at": _time.monotonic(), "by": interaction.user.id,
+            }
             if self.plan_state:
                 self.plan_state.rollback_actions.extend(executed_rollback_items)
 

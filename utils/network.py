@@ -28,14 +28,9 @@ def is_safe_url(url_str: str) -> Tuple[bool, Optional[str]]:
             ip_str = sockaddr[0]
             try:
                 ip = ipaddress.ip_address(ip_str)
-                if (
-                    ip.is_private
-                    or ip.is_loopback
-                    or ip.is_link_local
-                    or ip.is_multicast
-                    or ip.is_reserved
-                    or ip.is_unspecified
-                ):
+                # Only globally routable addresses: this also refuses carrier-grade NAT (100.64.0.0/10, used by
+                # some cloud metadata services), benchmarking and other special-purpose ranges.
+                if not ip.is_global or ip.is_multicast:
                     return False, f"Target resolves to restricted IP address ({ip_str})."
             except ValueError:
                 return False, f"Invalid IP address encountered ({ip_str})."

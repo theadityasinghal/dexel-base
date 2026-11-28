@@ -176,6 +176,19 @@ class AFK(commands.GroupCog, name="afk", description="AFK status and personal pr
         except (discord.Forbidden, discord.HTTPException):
             return None
 
+    async def _restore_nicknames_for_row(self, row: Any, user_id: int) -> None:
+        """Put back the nickname a cleared AFK row changed: its own server, or every server for a global AFK."""
+        orig_nick = row.get("original_nickname")
+        row_guild_id = row.get("guild_id") or 0
+        if row_guild_id > 0:
+            g = self.bot.get_guild(row_guild_id)
+            if g:
+                await self._try_restore_nickname(g, user_id, orig_nick)
+        else:
+            # Global AFK: the nickname may have been changed in any server; only "[AFK] ..." names are touched.
+            for g in self.bot.guilds:
+                await self._try_restore_nickname(g, user_id, orig_nick)
+
     async def _try_restore_nickname(self, guild: discord.Guild, user_id: int, original_name: Optional[str]) -> None:
         """Safely restore original member nickname."""
         try:
@@ -492,12 +505,7 @@ class AFK(commands.GroupCog, name="afk", description="AFK status and personal pr
                 away_secs = (datetime.now(timezone.utc) - since_dt.replace(tzinfo=timezone.utc)).total_seconds()
                 duration_str = format_duration(away_secs)
 
-            if row_guild_id and row_guild_id > 0:
-                g = self.bot.get_guild(row_guild_id)
-                if g:
-                    await self._try_restore_nickname(g, user_id, orig_nick)
-            elif row.get("is_global") and interaction.guild:
-                await self._try_restore_nickname(interaction.guild, user_id, orig_nick)
+            await self._restore_nicknames_for_row(row, user_id)
 
         # Deliver DM inbox
         await self._deliver_mention_inbox(user_id, duration_away_str=duration_str)
@@ -718,9 +726,7 @@ class AFK(commands.GroupCog, name="afk", description="AFK status and personal pr
 
                 # Restore nickname
                 for row in deleted_rows:
-                    orig_nick = row.get("original_nickname")
-                    if message.guild:
-                        await self._try_restore_nickname(message.guild, author_id, orig_nick)
+                    await self._restore_nicknames_for_row(row, author_id)
 
                 # Deliver DM inbox
                 await self._deliver_mention_inbox(author_id, duration_away_str=duration_str)
@@ -760,7 +766,10 @@ class AFK(commands.GroupCog, name="afk", description="AFK status and personal pr
         users_to_notify: List[Tuple[discord.Member, Dict[str, Any], Optional[str]]] = []
 
         for member, entry in mentioned_afk:
-            # 1. Log mention to database
+            # 1. Log mention to database (only from channels the AFK member can read: the snippet is DMed later)
+            perms = message.channel.permissions_for(member) if hasattr(message.channel, "permissions_for") else None
+            if perms is not None and not (perms.view_channel and perms.read_message_history):
+                continue
             try:
                 await db.log_afk_mention(
                     user_id=member.id,

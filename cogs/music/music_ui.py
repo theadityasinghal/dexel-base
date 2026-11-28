@@ -1200,7 +1200,7 @@ class QueueView(ModernV2LayoutView):
                 options.append(
                     discord.SelectOption(
                         label=label or f"Track {global_idx + 1}",
-                        value=str(global_idx),
+                        value=f"{global_idx}:{getattr(trk, 'identifier', '')}"[:100],
                         description=desc or "Unknown Artist",
                     )
                 )
@@ -1345,8 +1345,23 @@ class QueueView(ModernV2LayoutView):
             return
 
         try:
-            target_idx = int(values[0])
-            if 0 <= target_idx < len(self.player.queue):
+            raw_idx, _, identifier = str(values[0]).partition(":")
+            target_idx = int(raw_idx)
+            queue = list(self.player.queue)
+            # The queue may have moved since the menu was built: find the picked track by its identifier.
+            if identifier and not (0 <= target_idx < len(queue) and getattr(queue[target_idx], "identifier", "") == identifier):
+                target_idx = next((i for i, t in enumerate(queue) if getattr(t, "identifier", "") == identifier), -1)
+            if 0 <= target_idx < len(queue):
+                track_owner = Track.from_playable(queue[target_idx]).requester_id
+                if track_owner != interaction.user.id and _active_listeners(self.player) > 2:
+                    allowed, _ = perm_check(interaction.user, MODULE, "components", "queue_edit")
+                    if not allowed:
+                        err = create_v2_card_view(
+                            title="Not Allowed",
+                            description="Only the member who queued this track or someone with **Manage Server** can remove it while more than 2 people are listening.",
+                        )
+                        await interaction.response.send_message(view=err, ephemeral=True)
+                        return
                 if hasattr(self.player.queue, "delete"):
                     self.player.queue.delete(target_idx)
                 else:

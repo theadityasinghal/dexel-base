@@ -424,6 +424,12 @@ class Starboard(commands.GroupCog, name="starboard", description="Dexel Starboar
                     if source_is_nsfw and not sb_is_nsfw:
                         logger.debug(f"Skipping starboard entry for message {message_id}: source is NSFW and starboard is SFW.")
                         return
+                    # Privacy guard: never copy a message from a channel @everyone can't see into one they can.
+                    everyone = getattr(getattr(channel, "guild", None), "default_role", None)
+                    if everyone is not None and hasattr(channel, "permissions_for") and hasattr(sb_channel, "permissions_for"):
+                        if sb_channel.permissions_for(everyone).view_channel and not channel.permissions_for(everyone).view_channel:
+                            logger.debug(f"Skipping starboard entry for message {message_id}: source channel is private.")
+                            return
 
                 count = await self._count_stars(message, cfg)
                 entry = await db.get_starboard_entry(message_id)
@@ -436,9 +442,9 @@ class Starboard(commands.GroupCog, name="starboard", description="Dexel Starboar
                     await self._post_starboard_entry(db, message, count, cfg)
             except Exception:
                 logger.exception(f"Error processing starboard reaction for message {message_id}")
-            finally:
-                if not lock.locked():
-                    self._locks.pop(message_id, None)
+        # Outside the lock: drop the entry unless another reaction is already waiting on it.
+        if not lock.locked() and not getattr(lock, "_waiters", None):
+            self._locks.pop(message_id, None)
 
     async def _count_stars(self, message: discord.Message, cfg: Dict[str, Any]) -> int:
         """Count qualifying reactors (bots excluded, optional self-star exclusion)."""

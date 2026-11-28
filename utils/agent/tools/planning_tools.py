@@ -179,43 +179,63 @@ async def propose_implementation_plan(
 )
 async def rollback_last_action_plan(ctx: ToolContext, reason: Optional[str] = None) -> Dict[str, Any]:
     """Autonomous rollback tool allowing the agent to cleanly undo recent staged changes."""
-    from utils.agent.tools.moderation_tools import RECENT_ROLLBACK_STACKS
+    from utils.agent.tools.moderation_tools import (
+        BatchActionPlanView, RECENT_ROLLBACK_STACKS, take_rollback_stack,
+    )
 
-    rollback_items = RECENT_ROLLBACK_STACKS.get(ctx.channel_id, [])
+    perms = getattr(ctx.author, "guild_permissions", None)
+    is_admin = bool(perms and perms.administrator) or (ctx.guild is not None and ctx.author_id == ctx.guild.owner_id)
+    rollback_items = take_rollback_stack(ctx.channel_id, ctx.author_id, is_admin)
     if not rollback_items:
         return {
             "status": "no_actions_to_rollback",
-            "message": "No recent executed action plans found in this channel to roll back.",
-            "recovery_hint": "Actions can only be rolled back within 15 minutes of execution in the same channel.",
+            "message": "No action plan you executed here in the last 15 minutes can be undone.",
+            "recovery_hint": "Only the member who executed a plan (or an Administrator) can undo it, within 15 minutes.",
         }
 
-    revert_log = []
-    for item in reversed(rollback_items):
-        try:
-            r_func = item.get("rollback_func")
-            if callable(r_func):
-                res = r_func()
-                if inspect.iscoroutine(res) or asyncio.iscoroutine(res):
-                    await res
-                revert_log.append(f"Reverted: {item.get('description', 'Action')}")
-            elif item.get("entity_type") == "channel" and ctx.guild:
-                ch = ctx.guild.get_channel(item.get("entity_id"))
-                if ch:
-                    await ch.delete(reason=f"Action plan rollback: {reason or 'Requested by user'}")
-                    revert_log.append(f"Deleted channel #{item.get('entity_name', 'channel')}")
-            elif item.get("entity_type") == "role" and ctx.guild:
-                r = ctx.guild.get_role(item.get("entity_id"))
-                if r:
-                    await r.delete(reason=f"Action plan rollback: {reason or 'Requested by user'}")
-                    revert_log.append(f"Deleted role @{item.get('entity_name', 'role')}")
-        except Exception as e:
-            revert_log.append(f"Failed to revert {item.get('description', 'action')}: {str(e)}")
+    async def _execute_rollback():
+        revert_log = []
+        for item in reversed(rollback_items):
+            try:
+                r_func = item.get("rollback_func")
+                if callable(r_func):
+                    res = r_func()
+                    if inspect.iscoroutine(res) or asyncio.iscoroutine(res):
+                        await res
+                    revert_log.append(f"Reverted: {item.get('description', 'Action')}")
+                elif item.get("entity_type") == "channel" and ctx.guild:
+                    ch = ctx.guild.get_channel(item.get("entity_id"))
+                    if ch:
+                        await ch.delete(reason=f"Action plan rollback: {reason or 'Requested by user'}")
+                        revert_log.append(f"Deleted channel #{item.get('entity_name', 'channel')}")
+                elif item.get("entity_type") == "role" and ctx.guild:
+                    r = ctx.guild.get_role(item.get("entity_id"))
+                    if r:
+                        await r.delete(reason=f"Action plan rollback: {reason or 'Requested by user'}")
+                        revert_log.append(f"Deleted role @{item.get('entity_name', 'role')}")
+            except Exception as e:
+                revert_log.append(f"Failed to revert {item.get('description', 'action')}: {str(e)[:200]}")
+        RECENT_ROLLBACK_STACKS.pop(ctx.channel_id, None)
+        return "; ".join(revert_log) or "Nothing to undo."
 
-    RECENT_ROLLBACK_STACKS.pop(ctx.channel_id, None)
-
+    ctx.staged_actions.append({
+        "name": "rollback_last_action_plan",
+        "action_type": "↩️ Undo Last Action Plan",
+        "target_name": f"{len(rollback_items)} change(s)",
+        "target_id": "Rollback",
+        "required_perm": "manage_guild",
+        "reason": reason or "Undo the last executed plan",
+        "description": "Undo the last executed action plan",
+        "impact_details": "; ".join(str(i.get("description", "Action")) for i in rollback_items)[:900],
+        "hierarchy_check": "Passed",
+        "func": _execute_rollback,
+    })
+    if not ctx.attached_view or not isinstance(ctx.attached_view, BatchActionPlanView):
+        ctx.attached_view = BatchActionPlanView(ctx)
+    else:
+        ctx.attached_view._update_button_label()
     return {
-        "status": "rollback_completed",
-        "actions_reverted": len(revert_log),
-        "revert_log": revert_log,
-        "instruction": f"Successfully rolled back {len(revert_log)} changes. Inform the user.",
+        "status": "staged_pending_user_confirmation",
+        "action": "rollback_last_action_plan",
+        "instruction": "Undoing the last plan is staged. Ask the member to press Execute to confirm.",
     }

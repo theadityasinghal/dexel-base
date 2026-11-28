@@ -157,7 +157,7 @@ class ImagineView(discord.ui.View):
         if self.negative and self.negative.strip():
             params["negative"] = self.negative.strip()
 
-        encoded = urllib.parse.quote(self.prompt)
+        encoded = urllib.parse.quote(self.prompt, safe="")
         query = urllib.parse.urlencode(params)
         url = f"https://gen.pollinations.ai/image/{encoded}?{query}"
 
@@ -266,6 +266,7 @@ class ImagineView(discord.ui.View):
     },
     category="external",
     subagent="general",
+    mutation=True,  # spends the member's allowance: several calls in one reply run one after another
 )
 async def generate_image(
     ctx: ToolContext,
@@ -292,7 +293,7 @@ async def generate_image(
     # 1. Check token limit if database is available
     if ctx.db and hasattr(ctx.db, "get_daily_token_usage"):
         try:
-            usage = await ctx.db.get_daily_token_usage(ctx.author_id)
+            usage = await ai_cache.get_daily_token_usage(ctx.db, ctx.author_id)
             total_available = usage.get("total_remaining", usage.get("remaining", 0))
             if token_cost > total_available:
                 return {
@@ -300,10 +301,11 @@ async def generate_image(
                         f"AI token allowance exceeded. Generating an image with **{model_info['name']}** requires `{token_cost:,}` tokens, "
                         f"but you only have `{total_available:,}` tokens available (`{usage['remaining']:,}` daily)."
                     ),
-                    "recovery_hint": "Try using 'dreamshaper' (25,000 tokens) for a lightweight alternative, configure custom keys with /ai keys, or wait for daily reset at 00:00 UTC.",
+                    "recovery_hint": "Try 'dreamshaper' (25,000 tokens), or wait for the daily reset at 00:00 UTC.",
                 }
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning(f"[generate_image] Could not check the AI allowance: {e}")
+            return {"error": "I couldn't check your AI allowance right now. Try again in a moment."}
 
     # 2. Build request parameters
     clamped_width = min(max(256, int(width)), 2048) if width else 1024
@@ -321,7 +323,7 @@ async def generate_image(
     if negative and negative.strip():
         params["negative"] = negative.strip()
 
-    encoded_prompt = urllib.parse.quote(clean_prompt)
+    encoded_prompt = urllib.parse.quote(clean_prompt, safe="")
     query_str = urllib.parse.urlencode(params)
     url = f"https://gen.pollinations.ai/image/{encoded_prompt}?{query_str}"
 

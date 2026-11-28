@@ -297,6 +297,15 @@ def build_progress_embed(steps: List[str], finished: bool = False) -> discord.Em
     )
     return embed
 
+async def _send_leading_chunks(channel: Any, text: Optional[str]) -> Optional[str]:
+    """Send all but the last 2000-character piece of `text`; return the last piece (None when empty) so the
+    caller can send it together with its embeds and view."""
+    chunks = split_discord_message(text) if text and text.strip() else []
+    for chunk in chunks[:-1]:
+        await channel.send(content=chunk)
+    return chunks[-1] if chunks else None
+
+
 def get_next_midnight_ts() -> int:
     now_utc = datetime.now(timezone.utc)
     next_midnight = (now_utc + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -778,10 +787,11 @@ class AIChat(commands.GroupCog, name="ai", description="Configure AI chat, check
                     new_ctx.attached_view.message = sent
             else:
                 msg_content = response_text or "Updated plan feedback processed."
-                if interaction:
-                    await interaction.followup.send(content=msg_content)
-                else:
-                    await ctx.channel.send(content=msg_content)
+                for chunk in split_discord_message(msg_content):
+                    if interaction:
+                        await interaction.followup.send(content=chunk)
+                    else:
+                        await ctx.channel.send(content=chunk)
 
     async def run_plan_batch_turn(self, plan: PlanState, ctx: ToolContext) -> None:
         """Executes a phased turn for an approved Implementation Plan."""
@@ -932,7 +942,8 @@ class AIChat(commands.GroupCog, name="ai", description="Configure AI chat, check
             from utils.agent.tools.moderation_tools import BatchActionPlanView
             new_view = BatchActionPlanView(new_ctx, plan_state=plan, phase_number=plan.current_phase)
             safe_embs = sanitize_embeds_for_send(embeds_to_send)
-            sent = await ctx.channel.send(content=response_text if response_text.strip() else None, embeds=safe_embs, view=new_view)
+            last_chunk = await _send_leading_chunks(ctx.channel, response_text)
+            sent = await ctx.channel.send(content=last_chunk, embeds=safe_embs, view=new_view)
             new_view.message = sent
         else:
             plan.status = "completed"
@@ -956,8 +967,9 @@ class AIChat(commands.GroupCog, name="ai", description="Configure AI chat, check
             complete_embed.set_footer(text="Dexel Server Management Engine • 15m Undo Window Available")
             embeds_to_send.append(complete_embed)
             safe_embs = sanitize_embeds_for_send(embeds_to_send)
+            last_chunk = await _send_leading_chunks(ctx.channel, response_text)
             sent = await ctx.channel.send(
-                content=response_text if response_text.strip() else None,
+                content=last_chunk,
                 embeds=safe_embs,
                 view=undo_plan_view if undo_plan_view else discord.utils.MISSING,
             )
@@ -1578,10 +1590,17 @@ class AIChat(commands.GroupCog, name="ai", description="Configure AI chat, check
                     confirm_view = AIConfirmationView(author_id=message.author.id, audio_text=audio_text, timeout=300.0)
                     confirm_msg = await message.channel.send(view=confirm_view)
 
-                    await confirm_view.wait()
+                    # Don't hold the channel's AI lock while waiting for the member to confirm (up to 5 minutes).
+                    channel_lock = self.channel_locks[message.channel.id]
+                    channel_lock.release()
+                    try:
+                        await confirm_view.wait()
+                    finally:
+                        await channel_lock.acquire()
 
                     if not confirm_view.confirmed:
                         return
+                    history = list(self.chat_sessions[message.channel.id])  # other turns may have run meanwhile
 
                     # Explicitly mention to AI that the message was audio
                     user_prompt = (
@@ -1669,7 +1688,7 @@ class AIChat(commands.GroupCog, name="ai", description="Configure AI chat, check
                         else:
                             dm_embeds_to_send.extend(final_prog_embeds)
 
-                    if ctx.extra.get("staged_actions"):
+                    if ctx.staged_actions:
                         dm_embeds_to_send.append(build_staged_actions_embed(ctx))
 
                     generated_images = ctx.extra.get("generated_images", [])
@@ -1858,10 +1877,17 @@ class AIChat(commands.GroupCog, name="ai", description="Configure AI chat, check
                     confirm_view = AIConfirmationView(author_id=message.author.id, audio_text=audio_text, timeout=300.0)
                     confirm_msg = await message.channel.send(view=confirm_view, reference=msg_ref)
 
-                    await confirm_view.wait()
+                    # Don't hold the channel's AI lock while waiting for the member to confirm (up to 5 minutes).
+                    channel_lock = self.channel_locks[message.channel.id]
+                    channel_lock.release()
+                    try:
+                        await confirm_view.wait()
+                    finally:
+                        await channel_lock.acquire()
 
                     if not confirm_view.confirmed:
                         return
+                    history = list(self.chat_sessions[message.channel.id])  # other turns may have run meanwhile
 
                     # Explicitly mention to AI that the message was audio
                     user_prompt = (
@@ -1952,7 +1978,7 @@ class AIChat(commands.GroupCog, name="ai", description="Configure AI chat, check
                         else:
                             channel_embeds_to_send.extend(final_prog_embeds)
 
-                    if ctx.extra.get("staged_actions"):
+                    if ctx.staged_actions:
                         channel_embeds_to_send.append(build_staged_actions_embed(ctx))
 
                     generated_images = ctx.extra.get("generated_images", [])

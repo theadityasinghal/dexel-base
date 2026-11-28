@@ -158,7 +158,7 @@ class MusicMixin:
     async def create_playlist(self, owner_id: int, name: str, source: str = "dexel") -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         """Creates a playlist. Returns (playlist, None) or (None, "limit" | "name_taken")."""
         name = name.strip()[:100]
-        max_lists, _, _ = await self.playlist_limits(owner_id)
+        max_lists, _ = self.playlist_limits()
         async with self.pool.acquire() as conn:
             async with conn.transaction():
                 await conn.execute("SELECT pg_advisory_xact_lock(hashtext('music_playlists'), hashtext($1::text))", str(owner_id))
@@ -272,7 +272,7 @@ class MusicMixin:
 
         Each song dict has track_key, title, author, uri, artwork, duration_seconds.
         """
-        _, max_songs, _ = await self.playlist_limits(owner_id)
+        _, max_songs = self.playlist_limits()
         async with self.pool.acquire() as conn:
             async with conn.transaction():
                 await conn.execute("SELECT pg_advisory_xact_lock(hashtext('music_playlist'), hashtext($1::text))", str(playlist_id))

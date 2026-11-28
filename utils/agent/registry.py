@@ -4,6 +4,7 @@ import typing
 from typing import Callable, Dict, Any, List, Optional, Union
 from google.genai import types
 from config import config
+import hyperparams
 from utils.agent.context import ToolContext
 
 logger = logging.getLogger("dexel.agent")
@@ -482,6 +483,15 @@ class ToolRegistry:
                 "recovery_hint": "Check available tool names in your instructions or choose a supported alternative.",
             }
 
+        # Only tools this turn was offered (the switch-offs and scopes of runner.run hold even if the model
+        # names a tool that wasn't in its list)
+        offered = getattr(ctx, "extra", {}).get("offered_tools") if ctx is not None else None
+        if offered is not None and tool_name not in offered:
+            return {
+                "error": f"Tool '{tool_name}' isn't available here.",
+                "recovery_hint": "Use only the tools you were given for this request.",
+            }
+
         # Bot Owner-only enforcement
         if tool_entry.get("owner_only", False):
             if not ctx or ctx.author_id != config.OWNER_ID:
@@ -637,15 +647,19 @@ async def delegate_to_specialist(ctx: ToolContext, specialist: str, subtask_prom
             "line": f"⚡ Delegated subtask to **{subagent_meta.get('title')}**: *{subtask_prompt[:80]}...*",
         })
 
-    response_text, tokens, _ = await agent.run(
-        ctx=ctx,
-        user_prompt=subtask_prompt,
-        system_instruction=specialist_system_prompt,
-        chat_history=None,
-        max_iterations=6,
-        status_callback=status_cb,
-        allowed_subagents=[clean_spec, "general"],
-    )
+    ctx.extra["specialist_depth"] = ctx.extra.get("specialist_depth", 0) + 1
+    try:
+        response_text, tokens, _ = await agent.run(
+            ctx=ctx,
+            user_prompt=subtask_prompt,
+            system_instruction=specialist_system_prompt,
+            chat_history=None,
+            max_iterations=hyperparams.AGENT_SUBAGENT_MAX_ITERATIONS,
+            status_callback=status_cb,
+            allowed_subagents=[clean_spec, "general"],
+        )
+    finally:
+        ctx.extra["specialist_depth"] -= 1
 
     if tokens > 0 and db:
         try:

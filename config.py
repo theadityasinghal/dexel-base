@@ -17,13 +17,17 @@ def resolve_discord_token() -> str:
 
 
 def resolve_invite_url() -> str:
-    """Builds the OAuth bot-invite URL from the CLIENT_ID env var (the bot's application ID)."""
+    """Builds the OAuth bot-invite URL from the CLIENT_ID env var (the bot's application ID).
+
+    The permissions cover every module: messages and threads (tickets), Speak (music), roles and nicknames
+    (activity tiers, auto roles, dehoist), moderation, webhooks (feeds), Manage Server (invite tracking),
+    events and expressions (AI tools). No Administrator."""
     client_id = os.getenv("CLIENT_ID", "")
     if not client_id:
         return ""
     return (
         f"https://discord.com/oauth2/authorize?client_id={client_id}"
-        "&permissions=2182138944&integration_type=0&scope=bot+applications.commands"
+        "&permissions=1507402837110&integration_type=0&scope=bot+applications.commands"
     )
 
 
@@ -59,9 +63,10 @@ class Config:
     ANTHROPIC_API_KEY: str = os.getenv("ANTHROPIC_API_KEY", "")        # optional: multi-provider BYOK
     POLLINATIONS_API_KEY: str = os.getenv("POLLINATIONS_API_KEY", "")  # optional: /imagine
     KEENABLE_API_KEY: str = os.getenv("KEENABLE_API_KEY", "")          # optional: Keenable live web search
-    ENCRYPTION_KEY: str = os.getenv("ENCRYPTION_KEY", "")              # optional: AES-256 key for encrypting BYOK slots
+    ENCRYPTION_KEY: str = os.getenv("ENCRYPTION_KEY", "")              # required for own API keys (BYOK); unset = BYOK off
     REDDIT_CLIENT_ID: str = os.getenv("REDDIT_CLIENT_ID", "")          # optional: Reddit feeds
     REDDIT_CLIENT_SECRET: str = os.getenv("REDDIT_CLIENT_SECRET", "")
+    YOUTUBE_API_KEY: str = os.getenv("YOUTUBE_API_KEY", "")            # optional: /playlist import of YouTube playlists
 
     # Lavalink / Music Configuration (Self-Hosted Primary Node)
     LAVALINK_URI: str = os.getenv("LAVALINK_URI", "http://127.0.0.1:2333")

@@ -3,6 +3,7 @@ import re
 import datetime
 from typing import Dict, Any, List, Optional, Union
 import discord
+from config import config
 from utils.agent.registry import registry
 from utils.agent.context import ToolContext
 from utils.agent.tools.discord_tools import resolve_guild_member
@@ -66,6 +67,28 @@ def parse_permissions(perms_val: Optional[Union[List[str], str]]) -> discord.Per
             if hasattr(perms, normalized):
                 setattr(perms, normalized, True)
     return perms
+
+
+def caller_cannot_grant(ctx: ToolContext, perms: discord.Permissions, channel: Any = None) -> Optional[str]:
+    """Why the caller may not hand out these permissions (None when they may).
+
+    Dexel acts with its own rights, so without this a member with Manage Roles could have Dexel create an
+    Administrator role and give it to themselves. Members may only grant permissions they hold (in the
+    channel, for overwrites); the server owner, Administrators and the bot owner are not limited."""
+    author = ctx.author
+    guild = ctx.guild
+    if guild is None or getattr(author, "id", None) in (guild.owner_id, config.OWNER_ID or -1):
+        return None
+    caller_perms = getattr(author, "guild_permissions", None)
+    if caller_perms is None:
+        return "I can't check your permissions right now."
+    if caller_perms.administrator:
+        return None
+    held = channel.permissions_for(author) if channel is not None and hasattr(channel, "permissions_for") else caller_perms
+    missing = [name for name, value in perms if value and not getattr(held, name, False)]
+    if missing:
+        return f"You can't grant permissions you don't have yourself: {', '.join(missing)}."
+    return None
 
 
 def get_permissions_list(perms: discord.Permissions) -> List[str]:
@@ -178,6 +201,9 @@ async def create_role(
 
     parsed_col = parse_color(color) if color else discord.Color.default()
     parsed_perms = parse_permissions(permissions)
+    denied = caller_cannot_grant(ctx, parsed_perms)
+    if denied:
+        return {"error": denied}
     active_perms = get_permissions_list(parsed_perms)
     mod_reason = f"Dexel AI by {ctx.author.display_name}: {reason or 'Role creation requested'}"
     clean_name = name.strip()
@@ -361,6 +387,9 @@ async def edit_role(
         changes.append(f"Color: {str(parsed_col)}")
     if permissions is not None:
         parsed_perms = parse_permissions(permissions)
+        denied = caller_cannot_grant(ctx, parsed_perms)
+        if denied:
+            return {"error": denied}
         edit_kwargs["permissions"] = parsed_perms
         active_perms = get_permissions_list(parsed_perms)
         changes.append(f"Permissions: {', '.join(active_perms) or 'None'}")
@@ -1537,7 +1566,12 @@ async def edit_role_positions(
         if ctx.author != ctx.guild.owner and author_top and role >= author_top:
             return {"error": f"You cannot move role '{role.name}' which is higher than or equal to your highest role ({author_top.name})."}
 
-        role_positions_map[role] = int(pos_val)
+        new_pos = int(pos_val)
+        if ctx.author != ctx.guild.owner and author_top and new_pos >= author_top.position:
+            return {"error": f"You can't move '{role.name}' to position {new_pos}: it must stay below your highest role ({author_top.name})."}
+        if new_pos >= bot_top.position:
+            return {"error": f"Dexel can't move '{role.name}' to position {new_pos}: it must stay below Dexel's highest role."}
+        role_positions_map[role] = new_pos
 
     if not role_positions_map:
         return {"error": "No valid roles provided to reorder."}
@@ -1785,6 +1819,16 @@ async def set_channel_permissions(
         if not target_obj:
             return {"error": f"Role '{target}' was not found."}
 
+    is_owner = getattr(ctx.author, "id", None) in (ctx.guild.owner_id, config.OWNER_ID or -1)
+    if not is_owner:
+        caller_here = channel.permissions_for(ctx.author) if isinstance(ctx.author, discord.Member) else None
+        if not caller_here or not (caller_here.view_channel and (caller_here.manage_roles or caller_here.administrator)):
+            return {"error": "You need to see that channel and manage its permissions to change them."}
+        author_top = getattr(ctx.author, "top_role", None)
+        target_top = target_obj if isinstance(target_obj, discord.Role) else getattr(target_obj, "top_role", None)
+        if author_top is not None and target_top is not None and target_top >= author_top and target_obj != ctx.author:
+            return {"error": f"You can't change permissions for **{target_obj.name}**: it is at or above your highest role."}
+
     overwrite_dict = {}
     if allow:
         for p in allow:
@@ -1799,6 +1843,14 @@ async def set_channel_permissions(
 
     if not overwrite_dict:
         return {"error": "No valid permission names specified in allow or deny lists."}
+
+    granted = discord.Permissions.none()
+    for name, value in overwrite_dict.items():
+        if value:
+            setattr(granted, name, True)
+    denied_grant = caller_cannot_grant(ctx, granted, channel)
+    if denied_grant:
+        return {"error": denied_grant}
 
     new_overwrite = discord.PermissionOverwrite(**overwrite_dict)
     mod_reason = f"Dexel AI by {ctx.author.display_name}: {reason or 'Permission overwrite updated'}"

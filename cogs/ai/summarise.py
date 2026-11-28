@@ -105,6 +105,9 @@ class SummarizeCog(commands.Cog):
         """Message Context Menu callback: Summarize conversation surrounding this message."""
         from utils.decorators import should_be_ephemeral
         await interaction.response.defer(thinking=True, ephemeral=should_be_ephemeral(interaction))
+        if await ai_cache.over_daily_limit(getattr(self.bot, "db_manager", None), interaction.user.id):
+            await interaction.followup.send("You've used today's AI allowance. It resets at midnight UTC.", ephemeral=True)
+            return
         raw_messages: List[discord.Message] = []
         try:
             async for msg in message.channel.history(limit=50, before=message.created_at + timedelta(seconds=1)):
@@ -171,6 +174,15 @@ class SummarizeCog(commands.Cog):
             await interaction.followup.send(
                 f"I don't have permission to read messages in {channel.mention}."
             )
+            return
+        # The summary is posted here, so the caller must be able to read the channel themselves.
+        caller = interaction.user if isinstance(interaction.user, discord.Member) else None
+        caller_perms = channel.permissions_for(caller) if caller else None
+        if not caller_perms or not (caller_perms.view_channel and caller_perms.read_message_history):
+            await interaction.followup.send(f"You can't read {channel.mention}, so I can't summarize it for you.")
+            return
+        if await ai_cache.over_daily_limit(getattr(self.bot, "db_manager", None), interaction.user.id):
+            await interaction.followup.send("You've used today's AI allowance. It resets at midnight UTC.")
             return
 
         cutoff: Optional[datetime] = None

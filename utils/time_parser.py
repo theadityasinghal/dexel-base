@@ -54,7 +54,7 @@ def get_user_zone(tz_name: Optional[str]) -> zoneinfo.ZoneInfo:
     return zoneinfo.ZoneInfo("UTC")
 
 
-def parse_relative_time(duration_str: str) -> Optional[timedelta]:
+def _parse_relative_time(duration_str: str) -> Optional[timedelta]:
     """Parse relative time string like '10m', '2h', '1d', '1w', '1h30m', '45s'."""
     clean_str = duration_str.strip()
     if not clean_str:
@@ -167,12 +167,12 @@ def parse_absolute_time(time_str: str, tz_name: str = "UTC") -> Optional[datetim
     return None
 
 
-def parse_time_input(input_str: str, tz_name: str = "UTC") -> Optional[datetime]:
+def _parse_time_input(input_str: str, tz_name: str = "UTC") -> Optional[datetime]:
     """
     Parse any user time input, trying relative parsing first then absolute parsing.
     Returns timezone-aware UTC datetime.
     """
-    rel = parse_relative_time(input_str)
+    rel = _parse_relative_time(input_str)
     if rel:
         return datetime.now(timezone.utc) + rel
 
@@ -183,3 +183,19 @@ def parse_time_input(input_str: str, tz_name: str = "UTC") -> Optional[datetime]
     return None
 
 
+
+
+def parse_relative_time(duration_str: str) -> Optional[timedelta]:
+    """Parse relative time like '10m', '2h', '1d', '1w', '1h30m', '45s'. None when invalid or absurdly large."""
+    try:
+        return _parse_relative_time(duration_str)
+    except (OverflowError, ValueError):
+        return None
+
+
+def parse_time_input(input_str: str, tz_name: str = "UTC") -> Optional[datetime]:
+    """Parse any user time input (relative first, then absolute) to an aware UTC datetime, or None."""
+    try:
+        return _parse_time_input(input_str, tz_name)
+    except (OverflowError, ValueError):
+        return None

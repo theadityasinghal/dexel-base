@@ -66,8 +66,10 @@ async def create_channel_poll(
         return {"error": f"Channel with ID {target_channel_id} was not found or is not a text-based channel."}
 
     me = ctx.guild.me
-    if not getattr(me.guild_permissions, "send_messages", False):
+    if not channel.permissions_for(me).send_messages:
         return {"error": "Dexel lacks permission to send messages in this channel."}
+    if isinstance(ctx.author, discord.Member) and not channel.permissions_for(ctx.author).send_messages:
+        return {"error": "You can't send messages in that channel, so I can't post a poll there for you."}
 
     clean_question = question.strip()[:300]
     if not clean_question:

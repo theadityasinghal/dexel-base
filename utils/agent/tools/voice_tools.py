@@ -304,6 +304,7 @@ async def mute_member_voice(
         },
         "required": ["action"],
     },
+    required_perm="move_members",
     category="general",
     subagent="general",
 )

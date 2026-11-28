@@ -652,6 +652,14 @@ class Reminders(commands.Cog):
                             if isinstance(target_channel, discord.abc.Messageable):
                                 ch_guild = getattr(target_channel, "guild", None)
                                 ch_guild_id = ch_guild.id if ch_guild else None
+                                if ch_guild is not None:
+                                    # Access is checked again now: the member may have left, been banned or lost access.
+                                    from utils.members import resolve_member
+
+                                    owner = await resolve_member(ch_guild, user_id)
+                                    owner_perms = target_channel.permissions_for(owner) if owner else None
+                                    if not owner_perms or not (owner_perms.view_channel and owner_perms.send_messages):
+                                        raise PermissionError("member can no longer post in that channel")
                                 if ch_guild_id:
                                     try:
                                         from utils.censor import resolve_censor_mode
@@ -670,7 +678,7 @@ class Reminders(commands.Cog):
                                 await target_channel.send(view=alert_view)
                                 await target_channel.send(
                                     f"<@{user_id}>",
-                                    allowed_mentions=discord.AllowedMentions(users=True),
+                                    allowed_mentions=discord.AllowedMentions(users=[discord.Object(id=user_id)]),
                                 )
                         except Exception as ch_err:
                             logger.debug(f"Channel delivery failed for reminder #{r_id} in channel {channel_id}: {ch_err}")
