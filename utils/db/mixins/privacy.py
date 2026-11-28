@@ -1,5 +1,5 @@
 import logging
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 logger = logging.getLogger("dexel.db")
 
@@ -89,3 +89,70 @@ class PrivacyMixin:
             content[:4000],
             dedupe_key,
         )
+
+    # --- Export and erase ------------------------------------------------------------------------
+
+    # (table, user column) a member's own data lives in. Server records (mod logs, tickets, giveaways they host,
+    # invite ledgers, starboard posts) belong to the server and are kept.
+    PERSONAL_TABLES = (
+        ("user_settings", "user_id"),
+        ("user_memory", "user_id"),
+        ("user_about_me", "user_id"),
+        ("user_ai_settings", "user_id"),
+        ("user_ai_providers", "user_id"),
+        ("user_token_usage", "user_id"),
+        ("user_command_stats", "user_id"),
+        ("user_inbox", "user_id"),
+        ("reminders", "user_id"),
+        ("afk_users", "user_id"),
+        ("afk_mentions", "user_id"),
+        ("user_activity_hourly", "user_id"),
+        ("user_activity_daily", "user_id"),
+        ("user_activity_monthly", "user_id"),
+        ("giveaway_entries", "user_id"),
+        ("music_liked_songs", "user_id"),
+        ("music_saved_playlists", "user_id"),
+        ("music_playlists", "owner_id"),
+        ("member_invites", "user_id"),
+    )
+    # Never exported, even to their owner: stored secrets.
+    EXPORT_HIDDEN_COLUMNS = {"encrypted_key"}
+
+    async def export_user_data(self, user_id: int) -> Dict[str, Any]:
+        """Everything stored about a user in PERSONAL_TABLES, one list of rows per table."""
+        out: Dict[str, Any] = {"user_id": str(user_id)}
+        for table, column in self.PERSONAL_TABLES:
+            try:
+                rows = await self.pool.fetch(f"SELECT * FROM {table} WHERE {column} = $1", user_id)
+            except Exception as e:
+                logger.warning(f"Export of {table} for {user_id} failed: {e}")
+                out[table] = {"error": "could not be read"}
+                continue
+            out[table] = [
+                {k: (str(v) if isinstance(v, int) and k.endswith("_id") else v)
+                 for k, v in dict(r).items() if k not in self.EXPORT_HIDDEN_COLUMNS}
+                for r in rows
+            ]
+        return out
+
+    async def purge_user_data(self, user_id: int) -> Dict[str, int]:
+        """Delete a user's rows from PERSONAL_TABLES in one transaction. Returns rows deleted per table."""
+        deleted: Dict[str, int] = {}
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                for table, column in self.PERSONAL_TABLES:
+                    res = await conn.execute(f"DELETE FROM {table} WHERE {column} = $1", user_id)
+                    try:
+                        deleted[table] = int(str(res).split()[-1])
+                    except (ValueError, IndexError):
+                        deleted[table] = 0
+        try:
+            from utils.ai_cache import ai_cache
+
+            ai_cache.invalidate_user_memory(user_id)
+            ai_cache.invalidate_user_settings(user_id)
+            ai_cache.invalidate_user_usage(user_id)
+        except Exception:
+            pass
+        logger.info("Erased user %s: %d rows", user_id, sum(deleted.values()))
+        return deleted

@@ -19,8 +19,10 @@ from utils.ui import (
 logger = logging.getLogger("dexel.events")
 
 async def generate_guild_invite(guild: discord.Guild) -> Optional[str]:
-    """Safely fetch an existing invite or generate a new invite link for a guild."""
-    # 1. Try vanity invite if server has vanity feature
+    """The server's public vanity link for the join log, if it has one.
+
+    Dexel never reads a server's invites or creates new ones just to log a join: that would hand the bot owner
+    a permanent way into every server that adds the bot."""
     if "VANITY_URL" in guild.features:
         try:
             vanity = await guild.vanity_invite()
@@ -28,31 +30,6 @@ async def generate_guild_invite(guild: discord.Guild) -> Optional[str]:
                 return vanity.url
         except Exception:
             pass
-
-    # 2. Try fetching existing invites (requires Manage Guild)
-    me = guild.me
-    if me and me.guild_permissions.manage_guild:
-        try:
-            invites = await guild.invites()
-            if invites:
-                return invites[0].url
-        except Exception:
-            pass
-
-    # 3. Try creating a new invite in accessible text channels
-    for channel in guild.text_channels:
-        perms = channel.permissions_for(me)
-        if perms.create_instant_invite:
-            try:
-                invite = await channel.create_invite(
-                    max_age=0,
-                    max_uses=0,
-                    reason="Dexel Guild Join Logger",
-                )
-                return invite.url
-            except Exception:
-                continue
-
     return None
 
 async def get_guild_log_channel(bot: commands.Bot) -> Optional[discord.abc.Messageable]:
@@ -540,7 +517,7 @@ class Events(commands.Cog):
         """Handle full onboarding when Dexel is added to a new guild."""
         logger.info(f"Joined new guild: {getattr(guild, 'name', 'Unknown')} ({getattr(guild, 'id', 'Unknown')}) with {getattr(guild, 'member_count', 0)} members.")
 
-        # 1. Attempt to generate an invite link
+        # 1. The server's public vanity link, if any
         invite_url = None
         try:
             invite_url = await generate_guild_invite(guild)

@@ -128,7 +128,19 @@ class SettingsView(ModernV2LayoutView):
 
         container.add_item(row)
         container.add_item(discord.ui.Separator(visible=True))
-        container.add_item(discord.ui.TextDisplay("-# Click any button above to toggle settings or update your timezone."))
+        container.add_item(discord.ui.TextDisplay(
+            "**Your data**\n"
+            f"{EMOJI_REPLY} Download everything Dexel stores about you, or delete it (memory, settings, keys, "
+            "reminders, AFK, activity, playlists). Server records like moderation logs and tickets stay with the server."
+        ))
+        data_row = discord.ui.ActionRow()
+        export_btn = discord.ui.Button(label="Download my data", emoji="📦", style=discord.ButtonStyle.secondary)
+        export_btn.callback = self._on_export
+        data_row.add_item(export_btn)
+        purge_btn = discord.ui.Button(label="Delete my data", emoji="🗑️", style=discord.ButtonStyle.danger)
+        purge_btn.callback = self._on_purge
+        data_row.add_item(purge_btn)
+        container.add_item(data_row)
 
         self.add_item(container)
 
@@ -155,6 +167,50 @@ class SettingsView(ModernV2LayoutView):
         await db.set_user_notification_setting(self.user_id, self.activity_status)
         self._build_layout()
         await interaction.response.edit_message(view=self)
+
+    def _db(self):
+        return self.bot.get_db() if hasattr(self.bot, "get_db") else getattr(self.bot, "db_manager", None)
+
+    async def _on_export(self, interaction: discord.Interaction) -> None:
+        import io
+        import json
+
+        db = self._db()
+        if not db:
+            await interaction.response.send_message("Database service unavailable.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        data = await db.export_user_data(self.user_id)
+        payload = json.dumps(data, indent=2, default=str).encode("utf-8")
+        await interaction.followup.send(
+            "Here is everything Dexel stores about you.",
+            file=discord.File(io.BytesIO(payload), filename=f"dexel-data-{self.user_id}.json"),
+            ephemeral=True,
+        )
+
+    async def _on_purge(self, interaction: discord.Interaction) -> None:
+        from utils.ui import confirm_in_place
+
+        db = self._db()
+        if not db:
+            await interaction.response.send_message("Database service unavailable.", ephemeral=True)
+            return
+        ok = await confirm_in_place(
+            interaction,
+            "This deletes your memory, settings, own API keys, reminders, AFK status, activity points and playlists "
+            "in every server. It can't be undone.",
+            confirm_label="Delete my data",
+            title="Delete your data?",
+        )
+        if ok:
+            deleted = await db.purge_user_data(self.user_id)
+            self.activity_status, self.timezone = True, "UTC"
+            text = f"Deleted {sum(deleted.values())} records about you."
+        else:
+            text = "Nothing was deleted."
+        self._build_layout()
+        await interaction.edit_original_response(view=self)
+        await interaction.followup.send(text, ephemeral=True)
 
     async def _on_set_timezone_click(self, interaction: discord.Interaction) -> None:
         modal = SetTimezoneModal(self)
