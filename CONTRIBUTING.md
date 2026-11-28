@@ -48,7 +48,8 @@ All participants in this project are expected to adhere to our [Code of Conduct]
    At minimum for basic testing, supply:
    - `DISCORD_TOKEN` (from the [Discord Developer Portal](https://discord.com/developers/applications))
    - `DATABASE_URL` (`postgresql://user:password@localhost:5432/dexel`)
-   - `GEMINI_API_KEY` (if testing AI agent features)
+   - `GOOGLE_LLM_API` (if testing AI agent features)
+   - `ENCRYPTION_KEY` (if testing own API keys in `/ai config`)
    - `OWNER_ID` (your Discord User ID)
 
 5. *(Optional)* **Start Lavalink for music development:**
@@ -87,9 +88,9 @@ Before making changes, please read [`AGENTS.md`](AGENTS.md). Dexel Base has spec
 - **No clock timestamps in footers:** Never set `Embed.timestamp` or place formatted clocks in footer text (Discord natively renders message timestamps). The only exception is preserving the creation date of content that is being permanently deleted (e.g. nuke pins).
 
 ### 4. Database Schema & Access
-- All tables must be defined inside `DatabaseSchema.create_tables()` in `utils/db/schema.py` using `CREATE TABLE IF NOT EXISTS` and `CREATE INDEX IF NOT EXISTS`. Dexel self-migrates on startup.
+- All tables are declared in `SCHEMA_SQL` in `utils/db/schema.py` using `CREATE TABLE IF NOT EXISTS` and `CREATE INDEX IF NOT EXISTS`; it is applied on every startup.
 - Database access is organized into domain mixins under `utils/db/mixins/`.
-- Guild configs follow the `get_<name>_config` (returns defaults if empty) and `update_<name>_config` (upsert via `INSERT ... ON CONFLICT (guild_id) DO UPDATE`) pattern.
+- Module settings are read and written with `db.get_module_config(module, guild_id)` / `db.update_module_config(...)`, driven by the module's `ModuleSpec` in `utils/modules/specs/`.
 - Handle JSONB columns safely: getters should handle strings (`json.loads`), lists, and fallbacks; setters must serialize lists with `json.dumps()`.
 
 ### 5. Tunable Parameters
@@ -100,43 +101,29 @@ Before making changes, please read [`AGENTS.md`](AGENTS.md). Dexel Base has spec
 - AI tools in `utils/agent/tools/` must be registered with `@registry.register(...)` and provide clear recovery hints on failure.
 - Destructive or multi-step actions must stage their execution and attach an approval view rather than modifying state immediately.
 
-### 7. Help Command Catalog
-- `cogs/meta/help.py` maintains an explicit catalog of commands. When adding a new slash command, add its entry to the catalog in `help.py`.
+### 7. Permissions, gates and members
+- Who may run a command or press a button comes from `resources/permissions.json` (`@require_perm` / `utils.permissions.check`). Add an entry for every new command or button.
+- New command roots belong to a module in `MODULE_CATALOG` (`utils/command_gate.py`); listeners and loops of a module check `bot.guild_registry.is_config_active(...)`.
+- Look up members with `utils.members.resolve_member` (the member cache fills in the background).
+- `/help` is generated from the command tree, so there is no catalog to update.
 
 ---
 
 ## Verification & Testing
 
-Dexel does not use an external test suite. Before committing or opening a pull request, run the following verification steps:
+Before committing or opening a pull request:
 
 1. **Syntax validation:**
    ```bash
    python3 -m py_compile <all modified .py files>
    ```
 
-2. **Import smoke test:**
-   Ensure modules import cleanly without missing dependencies:
+2. **Test suite** (no Discord token or database needed):
    ```bash
-   python3 -c "import bot, config, hyperparams"
+   python -m unittest discover -s tests -t .
    ```
-
-3. **Bot startup simulation:**
-   Verify that all cogs load and that slash command names and descriptions satisfy Discord length constraints:
-   ```bash
-   python3 -c "
-   import asyncio, discord
-   from discord.ext import commands
-
-   async def test_sync():
-       bot = commands.Bot(command_prefix='!', intents=discord.Intents.default())
-       # Load cogs and assert all tree commands obey limits
-       for cmd in bot.tree.get_commands():
-           assert len(cmd.name) <= 32, f'Command name too long: {cmd.name}'
-           assert len(cmd.description) <= 100, f'Description too long for {cmd.name}: {cmd.description}'
-
-   asyncio.run(test_sync())
-   "
-   ```
+   It loads every cog into a throwaway bot, checks Discord's command limits, renders the setup panels and
+   help pages, checks permission keys and member lookups, and covers the AI agent's security fixes.
 
 ---
 

@@ -156,57 +156,48 @@ async def get_tool_info(ctx: ToolContext, tool_name: str) -> Dict[str, Any]:
 
 @registry.register(
     name="list_bot_commands",
-    description="List user-facing Discord slash commands in Dexel, grouped by feature area (ai, moderation, tickets, economy, giveaways, reminders, activity, server, games, utility, premium).",
+    description="List Dexel's slash commands, grouped by module (moderation, tickets, giveaways, music, ai, utility ...).",
     parameters={
         "type": "object",
         "properties": {
             "category": {
                 "type": "string",
-                "description": "Optional category filter: 'ai', 'moderation', 'tickets', 'giveaways', 'reminders', 'activity', 'server', 'games', 'utility', 'premium'.",
+                "description": "Optional module filter, e.g. 'moderation', 'tickets', 'giveaways', 'music', 'ai', 'utility'.",
             }
         },
     },
     category="discovery",
 )
 async def list_bot_commands(ctx: ToolContext, category: Optional[str] = None) -> Dict[str, Any]:
-    """Returns a structured directory of Dexel's slash commands."""
-    try:
-        from cogs.meta.help import CATEGORIES, COMMANDS
-    except ImportError:
-        CATEGORIES, COMMANDS = {}, {}
+    """Every slash command from the live command tree, grouped by module."""
+    from cogs.meta.help import commands_by_module, module_name
 
+    if not ctx.bot:
+        return {"error": "The command list isn't available here."}
     cat_filter = category.lower().strip() if category else None
     results = {}
-
-    for cat_id, (title, summary) in CATEGORIES.items():
-        if cat_id == "home":
+    for key, cmds in commands_by_module(ctx.bot).items():
+        title = module_name(key)
+        if cat_filter and cat_filter not in key and cat_filter not in title.lower():
             continue
-        if cat_filter and cat_filter != cat_id and cat_filter not in cat_id and cat_filter not in title.lower():
-            continue
-
-        lines = [line.strip() for line in summary.split("\n") if "`" in line]
-        results[cat_id] = {
-            "title": title,
-            "commands": lines,
-        }
-
+        results[key] = {"title": title, "commands": [f"/{c.qualified_name}: {c.description}" for c in cmds]}
     return {
         "status": "success",
         "filter": category or "all",
         "command_groups": results,
-        "note": "Use 'get_command_info' with any command name (e.g. '/ai setup') for in-depth parameter details.",
+        "note": "Use 'get_command_info' with a command name (e.g. 'ticket setup') for its options and permissions.",
     }
 
 
 @registry.register(
     name="get_command_info",
-    description="Get comprehensive details, parameters, required permissions, and usage instructions for any user-facing Discord slash command in Dexel.",
+    description="Get the description, options and who may use any of Dexel's slash commands.",
     parameters={
         "type": "object",
         "properties": {
             "command_name": {
                 "type": "string",
-                "description": "Name of the command to inspect (e.g. 'ai setup', 'ban', 'ticket config', 'giveaway create', 'greeting').",
+                "description": "Name of the command to inspect (e.g. 'ai config', 'ban', 'ticket setup', 'giveaway create').",
             }
         },
         "required": ["command_name"],
@@ -214,37 +205,27 @@ async def list_bot_commands(ctx: ToolContext, category: Optional[str] = None) ->
     category="discovery",
 )
 async def get_command_info(ctx: ToolContext, command_name: str) -> Dict[str, Any]:
-    """Returns detailed documentation for a specific Discord command."""
+    """Details of one slash command from the live command tree."""
+    from cogs.meta.help import leaf_commands, module_name, module_of, permission_text
+
+    if not ctx.bot:
+        return {"error": "The command list isn't available here."}
     clean_name = command_name.strip().lstrip("/").lower()
-
-    try:
-        from cogs.meta.help import COMMANDS
-    except ImportError:
-        COMMANDS = {}
-
-    cmd_info = COMMANDS.get(clean_name)
-    if not cmd_info:
-        # Search by partial match
-        matches = [k for k in COMMANDS if clean_name in k or k in clean_name]
-        if matches:
-            cmd_info = COMMANDS[matches[0]]
-            clean_name = matches[0]
-
-    if not cmd_info:
+    cmds = leaf_commands(ctx.bot)
+    cmd = next((c for c in cmds if c.qualified_name.lower() == clean_name), None)
+    if cmd is None:
+        cmd = next((c for c in cmds if clean_name in c.qualified_name.lower()), None)
+    if cmd is None:
         return {
-            "error": f"Command '/{command_name}' not found in command registry.",
-            "suggestion": "Call 'list_bot_commands' to see all registered slash commands.",
+            "error": f"Command '/{command_name}' doesn't exist.",
+            "suggestion": "Call 'list_bot_commands' to see every slash command.",
         }
-
     return {
-        "command": cmd_info.get("name", f"/{clean_name}"),
-        "category": cmd_info.get("category", "General"),
-        "description": cmd_info.get("description", ""),
-        "usage": cmd_info.get("usage", ""),
-        "required_permissions": cmd_info.get("permissions", "None"),
+        "command": f"/{cmd.qualified_name}",
+        "module": module_name(module_of(cmd.qualified_name.split()[0])),
+        "description": cmd.description,
+        "who_can_use_it": permission_text(cmd),
         "parameters": [
-            {"name": p[0], "optional": p[1], "description": p[2]}
-            for p in (cmd_info.get("parameters") or [])
+            {"name": p.name, "required": p.required, "description": p.description} for p in cmd.parameters
         ],
-        "notes": cmd_info.get("notes"),
     }

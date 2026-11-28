@@ -24,7 +24,7 @@ logger = logging.getLogger("dexel.music.lyrics")
 
 LRCLIB_SEARCH = "https://lrclib.net/api/search"
 SAAVN_LYRICS = "https://www.jiosaavn.com/api.php"
-HEADERS = {"User-Agent": "Dexel Discord bot (https://dexel.tech)"}
+HEADERS = {"User-Agent": "Dexel Base Discord bot"}
 GAP = "♪"  # shown for empty timed lines (instrumental parts)
 LEAD = 0.4  # show a line slightly early to cover message edit latency
 

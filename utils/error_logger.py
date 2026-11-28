@@ -36,7 +36,9 @@ class ErrorLogger:
         b = bot or cls._bot_instance
         if not b:
             return None
-        channel_id = getattr(config, "ERROR_LOG_CHANNEL_ID", 1539311609015697428)
+        channel_id = getattr(config, "ERROR_LOG_CHANNEL_ID", 0)
+        if not channel_id:
+            return None  # no error log channel configured
         channel = b.get_channel(channel_id)
         if not channel:
             now = time.time()

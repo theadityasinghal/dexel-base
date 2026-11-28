@@ -7,6 +7,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.0.0] - 2026-11-28
+
+A refresh of every module Dexel Base already had, a security and bug-fix pass, and the shared
+infrastructure the modules now run on. No new modules. This release starts from a fresh database:
+there is no migration from 2.x data.
+
+### Added
+- **Admin hub and gates:** `/dashboard` turns modules on and off per server (configGate) and limits
+  commands to channels (commandGate). Modules with background work start off until an admin turns them on.
+- **Permissions file:** `resources/permissions.json` decides who may run every command and button.
+- **Setup panels:** every module has a `/<module> setup` panel (or `/greetings`, `/autolog`, `/dehoist`,
+  `/feeds`) with Settings, 1-click setup and reset.
+- **Background member loading** (`utils/members.py`): fast startup, no "not a member" from a partial cache.
+- **Music:** playlists (with Spotify, YouTube and JioSaavn import), liked songs, history, lyrics, vote skip,
+  loop modes, session autoplay and resume after a restart.
+- **Tickets:** numbered tickets in private threads, topics, claim/release, one card per ticket, `.txt`
+  transcripts and AI summaries on close.
+- **Giveaways:** scheduled starts, bonus entries, a draw audit trail and a Manage panel.
+- **Greetings:** a welcome DM and separate title, text and footer for every card.
+- **`/settings`:** download or delete everything Dexel stores about you.
+- **Tests:** a `unittest` suite in `tests/` (no Discord token or database needed).
+
+### Changed
+- `/help` is generated from the live command tree, so it always matches the real commands.
+- Module settings commands are `/<module> setup`; `/getstarted` is replaced by `/dashboard`.
+- Buttons and text use plain unicode icons, so panels work with any bot token.
+- Feeds, music, reminders and playlists have fixed limits in `hyperparams.py` (Dexel Base has one tier).
+- The invite link asks for the permissions the modules need (Speak, threads, moderation, roles,
+  webhooks) and never Administrator. The Presence intent is optional (`ENABLE_PRESENCE_INTENT`).
+
+### Fixed
+- **The AI agent could not run:** the runner asked the tool registry for methods that didn't exist,
+  so every `/ai chat` and AI-channel turn failed. The AI config also read a missing column, and
+  `/ai usage` a missing table.
+- AI robustness: provider calls time out, failures show one short card instead of raw provider text,
+  broken models stop being retried, image requests only go to vision models, quotas count every token,
+  and tool calls that change something run in order.
+- Agent tools: snowflake IDs no longer lose digits, `get_tool_info` works, AutoMod rules can be created,
+  and the server's tool switches apply on every path.
+- 16 commands awaited a plain method and failed (the AI and counting cogs didn't load); memory edits,
+  the nuke tool, FAQ add and search, playlists, message-edit logs and the owner blacklist all crashed.
+- A failed auto-unban made a temp ban permanent; ticket auto-close could delete live tickets.
+
+### Security
+- Members could have the AI grant them permissions they don't hold (for example an Administrator role),
+  read channels they can't see, post through other servers' webhooks, edit Dexel's messages, or remove
+  others' reactions. All of these now check the caller.
+- Server-side request forgery: web page reads, emoji/sticker/sound imports, BYOK base URLs and `/play`
+  links can only reach public addresses.
+- Own API keys (BYOK) need `ENCRYPTION_KEY`; the fallback to the bot token or a public constant is gone.
+- The join log no longer creates or reads invites to servers that add the bot.
+- `/profile` no longer shows another member's AI memory; `/summarize` checks the caller can read
+  the channel; blacklisted users are refused on buttons and forms too.
+
+---
+
 ## [2.0.0] - 2026-09-06
 
 ### Added
