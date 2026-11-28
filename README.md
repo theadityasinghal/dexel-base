@@ -16,6 +16,8 @@ A production-grade, multi-purpose Discord bot. Open sourced as a reference imple
 </div>
 
 > This is the **base** edition of Dexel. Every feature here is free and self-hostable. No tiers, no external dashboard, no lock-in. Clone it, run it, learn from it, fork it.
+>
+> Just want Dexel in your server without hosting it? The hosted bot lives at **[dexel.tech](https://dexel.tech)** ([docs](https://dexel.tech/docs)), and you can **[add it to Discord](https://dexel.tech/invite?ref=github)** in a minute.
 
 ## What's inside
 
