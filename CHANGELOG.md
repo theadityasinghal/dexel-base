@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [2.1.0] - 2026-11-28
+## [3.0.0] - 2026-11-28
 
 A refresh of every module Dexel Base already had, a security and bug-fix pass, and the shared
 infrastructure the modules now run on. No new modules. This release starts from a fresh database:
