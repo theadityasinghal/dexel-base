@@ -8,6 +8,30 @@ import asyncpg
 
 logger = logging.getLogger("dexel.db")
 
+_FEED_COLUMNS = """id, guild_id, channel_id, feed_type, source_id, ping_role_id,
+                   custom_message, flair_filter, use_webhook, total_posts_delivered,
+                   enabled, last_error, consecutive_errors, last_delivered_at,
+                   created_at, updated_at"""
+
+# Columns the API/bot may modify through update_feed_subscription (guards the dynamic SQL).
+_FEED_UPDATABLE_FIELDS = frozenset(
+    {"channel_id", "ping_role_id", "custom_message", "flair_filter", "use_webhook", "enabled", "source_id"}
+)
+
+
+def normalize_feed_source(feed_type: str, source_id: str) -> Tuple[str, str]:
+    """Returns the canonical (feed_type, source_id) pair stored in the database."""
+    feed_type_clean = feed_type.strip().lower()
+    if feed_type_clean == "github":
+        feed_type_clean = "github_repo"
+    if feed_type_clean == "reddit":
+        clean_source = source_id.strip().lower().removeprefix("r/").removeprefix("/")
+    elif feed_type_clean == "github_user":
+        clean_source = source_id.strip().removeprefix("@")
+    else:
+        clean_source = source_id.strip()
+    return feed_type_clean, clean_source
+
 
 class FeedsMixin:
     pool: Any
@@ -16,14 +40,11 @@ class FeedsMixin:
     async def get_guild_feed_subscriptions(self, guild_id: int) -> List[asyncpg.Record]:
         """Fetches all feed subscriptions for a specific guild."""
         return await self.pool.fetch(
-            """
-            SELECT id, guild_id, channel_id, feed_type, source_id, ping_role_id,
-                   custom_message, flair_filter, use_webhook, total_posts_delivered,
-                   enabled, last_error, consecutive_errors,
-                   created_at, updated_at
+            f"""
+            SELECT {_FEED_COLUMNS}
             FROM feed_subscriptions
             WHERE guild_id = $1
-            ORDER BY created_at ASC;
+            ORDER BY created_at ASC, id ASC;
             """,
             guild_id,
         )
@@ -31,11 +52,8 @@ class FeedsMixin:
     async def get_feed_subscription(self, feed_id: int) -> Optional[asyncpg.Record]:
         """Fetches a single feed subscription by ID."""
         return await self.pool.fetchrow(
-            """
-            SELECT id, guild_id, channel_id, feed_type, source_id, ping_role_id,
-                   custom_message, flair_filter, use_webhook, total_posts_delivered,
-                   enabled, last_error, consecutive_errors,
-                   created_at, updated_at
+            f"""
+            SELECT {_FEED_COLUMNS}
             FROM feed_subscriptions
             WHERE id = $1;
             """,
@@ -43,7 +61,7 @@ class FeedsMixin:
         )
 
     async def get_guild_feed_count(self, guild_id: int) -> int:
-        """Returns total active feed count for a guild."""
+        """Returns the total number of feed subscriptions (active and paused) for a guild."""
         row = await self.pool.fetchrow(
             "SELECT COUNT(*) as count FROM feed_subscriptions WHERE guild_id = $1",
             guild_id,
@@ -62,11 +80,7 @@ class FeedsMixin:
         use_webhook: bool = False,
     ) -> int:
         """Creates a new feed subscription and returns its ID."""
-        feed_type_clean = feed_type.strip().lower()
-        if feed_type_clean == "reddit":
-            clean_source = source_id.strip().lower().removeprefix("r/").removeprefix("/")
-        else:
-            clean_source = source_id.strip()
+        feed_type_clean, clean_source = normalize_feed_source(feed_type, source_id)
 
         row = await self.pool.fetchrow(
             """
@@ -89,17 +103,87 @@ class FeedsMixin:
         )
         return row["id"]
 
-    async def update_feed_subscription(self, feed_id: int, guild_id: Optional[int] = None, **kwargs: Any) -> None:
-        """Dynamically updates fields for a feed subscription with optional guild isolation check."""
+    async def create_feed_subscription_checked(
+        self,
+        guild_id: int,
+        max_feeds: int,
+        channel_id: int,
+        feed_type: str,
+        source_id: str,
+        ping_role_id: Optional[int] = None,
+        custom_message: Optional[str] = None,
+        flair_filter: Optional[str] = None,
+        use_webhook: bool = False,
+    ) -> Tuple[str, Optional[int]]:
+        """
+        Atomically enforces the guild's quota and rejects duplicates before inserting.
+        A per-guild advisory lock serializes concurrent creates so the quota cannot be exceeded.
+        Returns ("ok", feed_id), ("quota", None) or ("duplicate", existing_feed_id).
+        """
+        feed_type_clean, clean_source = normalize_feed_source(feed_type, source_id)
+        same_kind = ("github", "github_repo") if feed_type_clean == "github_repo" else (feed_type_clean,)
+
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("SELECT pg_advisory_xact_lock($1);", guild_id)
+
+                existing = await conn.fetchrow(
+                    """
+                    SELECT id FROM feed_subscriptions
+                    WHERE guild_id = $1 AND channel_id = $2
+                      AND feed_type = ANY($3::varchar[]) AND LOWER(source_id) = LOWER($4)
+                    LIMIT 1;
+                    """,
+                    guild_id,
+                    channel_id,
+                    list(same_kind),
+                    clean_source,
+                )
+                if existing:
+                    return "duplicate", existing["id"]
+
+                count_row = await conn.fetchrow(
+                    "SELECT COUNT(*) AS count FROM feed_subscriptions WHERE guild_id = $1;", guild_id
+                )
+                if (count_row["count"] if count_row else 0) >= max_feeds:
+                    return "quota", None
+
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO feed_subscriptions (
+                        guild_id, channel_id, feed_type, source_id, ping_role_id,
+                        custom_message, flair_filter, use_webhook, total_posts_delivered,
+                        enabled, created_at, updated_at
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, TRUE, NOW(), NOW())
+                    RETURNING id;
+                    """,
+                    guild_id,
+                    channel_id,
+                    feed_type_clean,
+                    clean_source,
+                    ping_role_id,
+                    custom_message,
+                    flair_filter.strip() if flair_filter else None,
+                    use_webhook,
+                )
+                return "ok", row["id"]
+
+    async def update_feed_subscription(self, feed_id: int, guild_id: Optional[int] = None, **kwargs: Any) -> bool:
+        """
+        Dynamically updates allow-listed fields for a feed subscription with optional guild isolation.
+        Returns True when a row was updated, False when no matching feed exists.
+        """
+        kwargs = {k: v for k, v in kwargs.items() if k in _FEED_UPDATABLE_FIELDS}
         if not kwargs:
-            return
+            return False
 
         set_clauses = []
         values = []
         for i, (key, value) in enumerate(kwargs.items(), start=1):
             if key == "source_id" and isinstance(value, str):
                 value = value.strip().removeprefix("r/").removeprefix("/")
-            elif key == "flair_filter" and isinstance(value, str):
+            elif key in ("flair_filter", "custom_message") and isinstance(value, str):
                 value = value.strip() if value.strip() else None
             set_clauses.append(f"{key} = ${i}")
             values.append(value)
@@ -113,7 +197,8 @@ class FeedsMixin:
             values.append(guild_id)
 
         query = f"UPDATE feed_subscriptions SET {', '.join(set_clauses)} WHERE {' AND '.join(where_clauses)};"
-        await self.pool.execute(query, *values)
+        res = await self.pool.execute(query, *values)
+        return str(res).endswith(" 1")
 
     async def delete_feed_subscription(self, feed_id: int, guild_id: Optional[int] = None) -> bool:
         """Deletes a feed subscription by ID with optional guild isolation. Associated seen posts are deleted via cascade."""
@@ -193,6 +278,7 @@ class FeedsMixin:
                     SET total_posts_delivered = total_posts_delivered + $2,
                         last_error = NULL,
                         consecutive_errors = 0,
+                        last_delivered_at = NOW(),
                         updated_at = NOW()
                     WHERE id = $1;
                     """,
@@ -254,42 +340,3 @@ class FeedsMixin:
             return int(res.split(" ")[1])
         except Exception:
             return 0
-
-    # --- Global Blacklists (Users / Guilds) ---
-    async def add_blacklist(self, target_id: int, target_type: str, reason: str, created_by: int) -> None:
-        """Adds or updates a blacklist entry for a user or guild."""
-        await self.pool.execute(
-            """
-            INSERT INTO bot_blacklists (target_id, target_type, reason, created_by, created_at)
-            VALUES ($1, $2, $3, $4, NOW())
-            ON CONFLICT (target_id, target_type)
-            DO UPDATE SET reason = EXCLUDED.reason, created_by = EXCLUDED.created_by, created_at = NOW();
-            """,
-            target_id,
-            target_type.lower(),
-            reason or "Violation of bot rules / abuse",
-            created_by,
-        )
-
-    async def remove_blacklist(self, target_id: int, target_type: str) -> bool:
-        """Removes a blacklist entry for a user or guild. Returns True if removed."""
-        res = await self.pool.execute(
-            """
-            DELETE FROM bot_blacklists
-            WHERE target_id = $1 AND target_type = $2;
-            """,
-            target_id,
-            target_type.lower(),
-        )
-        return "DELETE 1" in res
-
-    async def load_all_blacklists(self) -> list[asyncpg.Record]:
-        """Fetches all active blacklist entries."""
-        return await self.pool.fetch(
-            """
-            SELECT target_id, target_type, reason, created_at, created_by
-            FROM bot_blacklists
-            ORDER BY created_at DESC;
-            """
-        )
-

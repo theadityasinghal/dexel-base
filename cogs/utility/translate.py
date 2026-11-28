@@ -6,12 +6,17 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-import hyperparams
 from utils.translator import (
     GoogleTranslator,
     TranslationResult,
+    extract_message_text,
 )
-from utils.ui import COLOR_DEFAULT, ModernV2LayoutView
+from utils.transcriber import (
+    AudioTranscriber,
+    get_audio_attachments,
+    MAX_AUDIO_SIZE_BYTES,
+)
+from utils.ui import COLOR_DEFAULT, ModernV2LayoutView, format_card_header
 
 logger = logging.getLogger("dexel.translate")
 
@@ -23,22 +28,25 @@ class TranslateResultView(ModernV2LayoutView):
         self,
         result: TranslationResult,
         author: Optional[discord.User | discord.Member] = None,
+        guild_id: Optional[int] = None,
         timeout: float = 600.0,
     ) -> None:
         super().__init__(timeout=timeout)
         self.result = result
         self.author = author
+        self.guild_id = guild_id or (getattr(author, "guild", None).id if getattr(author, "guild", None) else None)
         self._build_layout()
 
     def _build_layout(self) -> None:
         self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
+        container = discord.ui.Container()
 
         # Header Title
         src_name = self.result.source_lang_name
         tgt_name = self.result.target_lang_name
+        title = f"Translation — {src_name} ➔ {tgt_name}"
         container.add_item(
-            discord.ui.TextDisplay(f"### 🌐 Translation — {src_name} ➔ {tgt_name}")
+            discord.ui.TextDisplay(format_card_header(title))
         )
         container.add_item(discord.ui.Separator(visible=True))
 
@@ -46,11 +54,6 @@ class TranslateResultView(ModernV2LayoutView):
         translated_text = self.result.translated_text.strip()
         if not translated_text:
             translated_text = "*[No translated text]*"
-        if len(translated_text) > 3900:
-            translated_text = translated_text[:3890] + "..."
-
-        container.add_item(discord.ui.TextDisplay(translated_text))
-        container.add_item(discord.ui.Separator(visible=True))
 
         # Original Text Context & Microcopy Footer
         orig_text = self.result.original_text.strip()
@@ -58,6 +61,22 @@ class TranslateResultView(ModernV2LayoutView):
             orig_text = orig_text[:145] + "..."
         # Escape markdown characters in original preview
         orig_clean = orig_text.replace("`", "'").replace("\n", " ")
+
+        if self.guild_id:
+            try:
+                from utils.censor import get_cached_censor_mode, censor_text
+                c_mode = get_cached_censor_mode(self.guild_id)
+                if c_mode != "off":
+                    translated_text = censor_text(translated_text, mode=c_mode)
+                    orig_clean = censor_text(orig_clean, mode=c_mode)
+            except Exception:
+                pass
+
+        if len(translated_text) > 3900:
+            translated_text = translated_text[:3890] + "..."
+
+        container.add_item(discord.ui.TextDisplay(translated_text))
+        container.add_item(discord.ui.Separator(visible=True))
 
         footer_text = f"-# Original ({self.result.source_lang_code}): \"{orig_clean}\""
         container.add_item(discord.ui.TextDisplay(footer_text))
@@ -154,22 +173,47 @@ class Translate(commands.Cog):
         message: discord.Message,
     ) -> None:
         """Context menu action to quickly translate any message into English."""
-        if not message.content or not message.content.strip():
-            await interaction.response.send_message(
-                "⚠️ This message does not contain any text to translate.",
-                ephemeral=True,
-            )
+        # Extract text from content, embeds, Components V2 containers, polls, and forwarded snapshots
+        text = extract_message_text(message)
+
+        # If no text was found, check if the message has an audio/voice attachment
+        if not text:
+            audio_attachments = get_audio_attachments(message)
+            if audio_attachments:
+                att = audio_attachments[0]
+                if att.size <= MAX_AUDIO_SIZE_BYTES:
+                    await interaction.response.defer(ephemeral=True)
+                    try:
+                        audio_bytes = await att.read()
+                        res = await AudioTranscriber.transcribe_bytes(
+                            audio_bytes=audio_bytes,
+                            filename=att.filename,
+                            content_type=att.content_type,
+                        )
+                        if res.get("success"):
+                            text = (res.get("text") or "").strip()
+                    except Exception as e:
+                        logger.warning(f"Audio transcription for translation failed: {e}")
+
+        if not text or not text.strip():
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    "⚠️ This message does not contain any readable text or supported audio to translate.",
+                    ephemeral=True,
+                )
+            else:
+                await interaction.followup.send(
+                    "⚠️ This message does not contain any readable text or speech to translate.",
+                    ephemeral=True,
+                )
             return
 
-        text = message.content.strip()
-        if len(text) > hyperparams.TRANSLATION_MAX_CHARS:
-            await interaction.response.send_message(
-                f"⚠️ Message text exceeds the maximum limit of {hyperparams.TRANSLATION_MAX_CHARS:,} characters.",
-                ephemeral=True,
-            )
-            return
+        text = text.strip()
+        if len(text) > 3900:
+            text = text[:3890] + "..."
 
-        await interaction.response.defer(ephemeral=True)
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True)
 
         result = await GoogleTranslator.translate(
             text=text,
@@ -182,7 +226,14 @@ class Translate(commands.Cog):
             await interaction.followup.send(f"❌ {err_msg}", ephemeral=True)
             return
 
-        view = TranslateResultView(result=result, author=interaction.user)
+        if interaction.guild_id:
+            try:
+                from utils.censor import resolve_censor_mode
+                await resolve_censor_mode(self.bot, interaction.guild_id)
+            except Exception:
+                pass
+
+        view = TranslateResultView(result=result, author=interaction.user, guild_id=interaction.guild_id)
         await interaction.followup.send(view=view, ephemeral=True)
 
 

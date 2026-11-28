@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import enum
 import functools
 import io
 from dataclasses import dataclass
@@ -12,11 +11,6 @@ import discord
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 from config import config
-
-class GreetingType(enum.Enum):
-    join = "join"
-    leave = "leave"
-
 
 @dataclass
 class LeaderboardEntry:
@@ -33,7 +27,6 @@ class LeaderboardEntry:
 
 # Module-level RAM caches shared across all ImageGenerator instances
 _TEMPLATE_CACHE: Dict[Tuple[str, str], Image.Image] = {}
-_WELCOME_BG_CACHE: Optional[Image.Image] = None
 
 
 @functools.lru_cache(maxsize=64)
@@ -75,18 +68,17 @@ def _get_avatar_masks(size: int, ring_width: int, shadow_blur: int) -> Tuple[Ima
 
 
 class ImageGenerator:
-    """Thread-safe generator for custom Discord greeting card images."""
+    """Thread-safe generator for rank, level-up, music and leaderboard cards. (Greeting pictures live in
+    utils/greeting_art.py.)"""
 
     def __init__(
         self,
-        background_path: Path = config.BACKGROUND_PATH,
         font_path: Path = config.FONT_PATH,
         avatar_size: int = 200,
     ):
-        self.background_path = background_path
         self.font_path = font_path
         self.avatar_size = avatar_size
-        self._template_dir = self.background_path.parent / "templates"
+        self._template_dir = Path(__file__).resolve().parent.parent / "assets" / "templates"
         self._preload_default_templates()
 
     def _hex_to_rgb(self, hex_str: str) -> tuple:
@@ -123,16 +115,6 @@ class ImageGenerator:
                         _TEMPLATE_CACHE[key] = bg
         except Exception:
             pass  # Fallbacks in _get_template handle errors safely
-
-    def _get_welcome_bg(self) -> Image.Image:
-        global _WELCOME_BG_CACHE
-        if _WELCOME_BG_CACHE is not None:
-            return _WELCOME_BG_CACHE
-        if self.background_path.exists():
-            _WELCOME_BG_CACHE = Image.open(self.background_path).convert("RGBA").resize((900, 400))
-        else:
-            _WELCOME_BG_CACHE = Image.new("RGBA", (900, 400), (30, 30, 46, 255))
-        return _WELCOME_BG_CACHE
 
     def _build_base_template(self, card_type: str, accent_hex: str) -> Image.Image:
         """Construct the static base background for a card type, including gradients and glows."""
@@ -344,14 +326,6 @@ class ImageGenerator:
         draw = ImageDraw.Draw(card)
         draw.rounded_rectangle((m, m, width - m, height - m), radius=corner_r, outline=(48, 48, 58, 255), width=m)
 
-        # "Level-up!" Header (static text)
-        avatar_size = 96 * m
-        av_x = 32 * m
-        text_x = av_x + avatar_size + 28 * m
-        header_font = self._inter_font("Bold", 34 * m)
-        header_y = (height - avatar_size) // 2 + 4 * m
-        draw.text((text_x, header_y), "Level-up!", font=header_font, fill="white")
-
         return card
 
     def _get_template(self, card_type: str, accent_color: str) -> Image.Image:
@@ -404,80 +378,6 @@ class ImageGenerator:
         ring.putalpha(ring_mask)
 
         return avatar, ring, shadow, ring_size
-
-    def _render_greeting_card(
-        self,
-        avatar_bytes: bytes,
-        display_name: str,
-        member_count: Optional[int],
-        accent_color: str = "#5865F2",
-    ) -> io.BytesIO:
-        size = self.avatar_size
-        ring_width = 8
-        ring_rgb = self._hex_to_rgb(accent_color)
-        clean_name = self._renderable(display_name, "Member")
-
-        avatar, ring, shadow, ring_size = self._circular_avatar_layers(
-            avatar_bytes, size, ring_rgb, ring_width=ring_width, shadow_blur=8
-        )
-
-        # Clone preloaded background from RAM
-        bg = self._get_welcome_bg().copy()
-
-        avatar_top = 80
-        ring_pos = ((bg.width - ring_size) // 2, avatar_top - ring_width)
-        shadow_pos = (ring_pos[0], ring_pos[1] + 6)
-        avatar_pos = ((bg.width - size) // 2, avatar_top)
-
-        bg.alpha_composite(shadow, shadow_pos)
-        bg.alpha_composite(ring, ring_pos)
-        bg.alpha_composite(avatar, avatar_pos)
-
-        draw = ImageDraw.Draw(bg)
-
-        # Draw username text (auto-shrink font for long names)
-        max_width = bg.width - 80
-        font_size = 40
-        font = self._inter_font("Bold", font_size)
-
-        while draw.textlength(clean_name, font=font) > max_width and font_size > 18:
-            font_size -= 2
-            font = self._inter_font("Bold", font_size)
-
-        name_w = draw.textlength(clean_name, font=font)
-        name_y = avatar_pos[1] + size + 30
-        draw.text(((bg.width - name_w) / 2, name_y), clean_name, font=font, fill="white")
-
-        # Subtitle text
-        sub_font = self._inter_font("Regular", 20)
-        valid_count = member_count if member_count is not None else 0
-        sub_text = f"Member #{valid_count}"
-        sub_w = draw.textlength(sub_text, font=sub_font)
-        sub_y = name_y + font_size + 8
-        draw.text(((bg.width - sub_w) / 2, sub_y), sub_text, font=sub_font, fill=(220, 220, 220, 255))
-
-        buf = io.BytesIO()
-        bg.save(buf, format="PNG", compress_level=3)
-        buf.seek(0)
-        return buf
-
-    async def generate_greeting_card(
-        self,
-        member: discord.Member,
-        accent_color: str = "#5865F2",
-    ) -> io.BytesIO:
-        try:
-            avatar_bytes = await member.display_avatar.with_format("png").with_size(256).read()
-        except Exception:
-            avatar_bytes = await member.display_avatar.read()
-
-        return await asyncio.to_thread(
-            self._render_greeting_card,
-            avatar_bytes,
-            member.display_name,
-            member.guild.member_count or 0,
-            accent_color,
-        )
 
     @staticmethod
     def _renderable(text: Optional[str], fallback: str) -> str:
@@ -661,6 +561,7 @@ class ImageGenerator:
         new_tier_name: str,
         points: float = 0.0,
         accent_color: str = "#EB459E",
+        username: str = "",
     ) -> io.BytesIO:
         m = 2
         width, height = 560 * m, 160 * m
@@ -688,30 +589,52 @@ class ImageGenerator:
 
         text_x = av_x + avatar_size + 28 * m
         max_text_w = width - text_x - 30 * m
-        header_y = av_y + 4 * m
+        # 1. Eyebrow "LEVEL UP"
+        eyebrow_font = self._inter_font("Bold", 11 * m)
+        eyebrow_y = av_y - 1 * m
+        draw.text((text_x, eyebrow_y), "LEVEL UP", font=eyebrow_font, fill=accent_rgb)
 
-        # Transition text: e.g. "Bronze • Silver" or "No Tier • Tier 1"
-        clean_old = self._renderable(old_tier_name, "-") if old_tier_name else "-"
+        # 2. Member Display Name + @username Handle
+        clean_name = self._renderable(display_name, "Member")
+        name_font = self._inter_font("Bold", 21 * m)
+        while draw.textlength(clean_name, font=name_font) > max_text_w and name_font.size > 14 * m:
+            clean_name = clean_name[:-2] + "…"
+
+        name_y = eyebrow_y + 18 * m
+        draw.text((text_x, name_y), clean_name, font=name_font, fill=(255, 255, 255, 255))
+
+        if username:
+            clean_user = f"@{username.lstrip('@')}"
+            handle_font = self._inter_font("Medium", 13 * m)
+            name_w = draw.textlength(clean_name, font=name_font)
+            if name_w + 12 * m + draw.textlength(clean_user, font=handle_font) <= max_text_w:
+                draw.text((text_x + name_w + 10 * m, name_y + 6 * m), clean_user, font=handle_font, fill=muted)
+
+        # 3. Transition text: e.g. "Bronze • Silver" or just "Active"
         clean_new = self._renderable(new_tier_name, "Active")
-        transition_text = f"{clean_old}  •  {clean_new}"
+        if old_tier_name:
+            clean_old = self._renderable(old_tier_name, "-")
+            transition_text = f"{clean_old}  •  {clean_new}"
+        else:
+            transition_text = clean_new
 
-        sub_size = 20
+        sub_size = 16
         sub_font = self._inter_font("SemiBold", sub_size * m)
-        while draw.textlength(transition_text, font=sub_font) > max_text_w and sub_size > 13:
+        while draw.textlength(transition_text, font=sub_font) > max_text_w and sub_size > 11:
             sub_size -= 1
             sub_font = self._inter_font("SemiBold", sub_size * m)
 
-        sub_y = header_y + 44 * m
+        sub_y = name_y + 30 * m
         draw.text((text_x, sub_y), transition_text, font=sub_font, fill=accent_rgb)
 
-        # Points pill badge
+        # 4. Points pill badge
         pts_text = f"{points:,.0f} pts" if points else "Milestone Reached"
         pts_font = self._inter_font("Medium", 13 * m)
         pts_w = draw.textlength(pts_text, font=pts_font)
         pill_w = pts_w + 20 * m
         pill_h = 24 * m
         pill_x = text_x
-        pill_y = sub_y + (sub_size + 14) * m
+        pill_y = sub_y + 26 * m
 
         draw.rounded_rectangle(
             (pill_x, pill_y, pill_x + pill_w, pill_y + pill_h),
@@ -756,6 +679,7 @@ class ImageGenerator:
             new_tier_name,
             points,
             accent_color,
+            getattr(member, "name", ""),
         )
 
     def _render_music_card(
@@ -992,15 +916,19 @@ class ImageGenerator:
             for idx, entry in enumerate(entries[:10]):
                 row_y = y_start + idx * row_height
 
-                # Caller highlight row background
+                # Caller highlight row background (alpha-composited to preserve obsidian card opacity)
                 if entry.is_caller:
-                    draw.rounded_rectangle(
+                    hl_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+                    hl_draw = ImageDraw.Draw(hl_layer)
+                    hl_draw.rounded_rectangle(
                         (42 * m, row_y - 1 * m, width - 42 * m, row_y + row_height - 3 * m),
                         radius=8 * m,
-                        fill=accent_rgb[:3] + (26,),
-                        outline=accent_rgb[:3] + (70,),
+                        fill=accent_rgb[:3] + (40,),
+                        outline=accent_rgb[:3] + (90,),
                         width=m,
                     )
+                    card.alpha_composite(hl_layer)
+                    draw = ImageDraw.Draw(card)
 
                 # Avatar ring color
                 if entry.rank == 1:

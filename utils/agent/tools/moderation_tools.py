@@ -1384,7 +1384,6 @@ async def nuke_channel(ctx: ToolContext, reason: Optional[str] = None, preserve_
 
         return f"Successfully nuked and recreated #{orig_name}."
 
-    from utils.agent.context import BatchActionPlanView
     ctx.staged_actions.append({
         "name": "nuke_channel",
         "action_type": "💣 Nuke Channel",

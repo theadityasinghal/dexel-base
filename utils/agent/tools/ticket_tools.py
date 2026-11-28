@@ -1,14 +1,11 @@
-import asyncio
 import json
 import logging
-import datetime
 from typing import Dict, Any, Optional, List
 import discord
 
 from utils.agent.registry import registry
 from utils.agent.context import ToolContext
 from utils.llm import LLMHelper, cosine_similarity
-from utils.ui import COLOR_DEFAULT
 
 logger = logging.getLogger("dexel.agent.ticket_tools")
 
@@ -30,55 +27,20 @@ logger = logging.getLogger("dexel.agent.ticket_tools")
     subagent="support",
 )
 async def call_staff(ctx: ToolContext, reason: Optional[str] = None) -> Dict[str, Any]:
-    """Calls human staff into the ticket channel with an AI Executive Summary and pauses AI responses."""
-    if not ctx.guild or not isinstance(ctx.channel, discord.TextChannel):
-        return {"error": "This tool can only be executed within a server text channel."}
-
+    """Calls human staff into the ticket (the Tickets cog pings the staff role in a card and pauses the AI)."""
+    cog = ctx.bot.get_cog("ticket") if ctx.bot else None
+    if not ctx.guild or cog is None:
+        return {"error": "This tool only works inside a ticket."}
+    summary_text = reason.strip() if reason else "The member asked for help from staff."
+    ok, text = await cog.call_staff(ctx.channel, ctx.author, summary=summary_text)
+    if not ok:
+        return {"error": text}
     ctx.extra["staff_called"] = True
-
-    staff_role_mention = "@here"
-    staff_role_name = "Staff"
-    if ctx.db:
-        try:
-            cfg = await ctx.db.get_ticket_config(ctx.guild.id)
-            if cfg and cfg.get("staff_role_id"):
-                role = ctx.guild.get_role(cfg["staff_role_id"])
-                if role:
-                    staff_role_mention = role.mention
-                    staff_role_name = role.name
-
-            await ctx.db.update_ticket_ai_state(
-                ctx.channel.id, ai_active=False, last_message_by="user"
-            )
-        except Exception as e:
-            logger.error(f"[ticket_tools.call_staff] Error updating ticket state in DB: {e}")
-
-    summary_text = reason.strip() if reason else "The user has requested human staff assistance for their inquiry."
-
-    embed = discord.Embed(
-        title="Human Staff Escalation",
-        description=f"{ctx.author.mention} requested assistance from **{staff_role_name}**.",
-        color=COLOR_DEFAULT,
-    )
-    embed.add_field(
-        name="📋 AI Executive Summary",
-        value=summary_text[:1024],
-        inline=False,
-    )
-    embed.add_field(name="👤 User", value=f"{ctx.author.display_name} (`{ctx.author.id}`)", inline=True)
-    embed.add_field(name="🎫 Channel", value=ctx.channel.mention, inline=True)
-    embed.set_footer(text="Automated AI responses are now paused for this ticket.")
-
-    try:
-        await ctx.channel.send(content=f"{staff_role_mention} 🚨 **Staff Requested!**", embed=embed)
-    except discord.HTTPException as e:
-        logger.warning(f"[ticket_tools.call_staff] Failed to send staff ping: {e}")
-
     return {
         "status": "success",
         "action": "call_staff",
         "executive_summary": summary_text,
-        "message": "Human staff have been notified with an executive summary and AI automated responses are now paused for this ticket.",
+        "message": "Staff were notified with the summary and AI replies are paused for this ticket.",
     }
 
 
@@ -101,18 +63,19 @@ from utils.agent.tools.moderation_tools import BatchActionPlanView
     subagent="support",
 )
 async def close_ticket(ctx: ToolContext, reason: Optional[str] = None) -> Dict[str, Any]:
-    """Initiates ticket closure, channel lock, and transcript generation via staged Action Plan."""
-    if not ctx.guild or not isinstance(ctx.channel, discord.TextChannel):
-        return {"error": "This tool can only be executed within a server ticket channel."}
-
-    cog = ctx.bot.get_cog("Tickets") or ctx.bot.get_cog("ticket")
-    if not cog or not hasattr(cog, "execute_ticket_close"):
-        return {"error": "Tickets cog unavailable to execute close action."}
+    """Stages closing the current ticket; the Tickets cog checks who may close it when Execute is pressed."""
+    cog = ctx.bot.get_cog("ticket") if ctx.bot else None
+    if not ctx.guild or cog is None:
+        return {"error": "This tool only works inside a ticket."}
+    ticket, _cfg = await cog.get_open_ticket(ctx.channel)
+    if ticket is None:
+        return {"error": "This channel is not an open ticket."}
 
     async def _execute_close():
-        ctx.extra["ticket_closed"] = True
-        await cog.execute_ticket_close(ctx.channel, ctx.author)
-        return f"Ticket #{ctx.channel.name} closed and transcript generated."
+        ok, text = await cog.close_ticket(ctx.channel, ctx.author, reason=reason)
+        if ok:
+            ctx.extra["ticket_closed"] = True
+        return text
 
     ctx.staged_actions.append({
         "name": "close_ticket",
@@ -121,7 +84,7 @@ async def close_ticket(ctx: ToolContext, reason: Optional[str] = None) -> Dict[s
         "target_id": ctx.channel.id,
         "reason": reason or "User requested ticket closure",
         "description": f"Close ticket #{ctx.channel.name}",
-        "impact_details": f"Locks ticket #{ctx.channel.name}, archives logs, and initiates ticket closure.",
+        "impact_details": "Closes the ticket and posts the summary and transcript.",
         "hierarchy_check": "Passed",
         "func": _execute_close,
     })
@@ -204,10 +167,10 @@ async def search_faq(ctx: ToolContext, query: str) -> Dict[str, Any]:
 
     guidance = {
         "bot_overview": "Dexel is a multi-purpose Discord bot with autonomous ReAct AI, music streaming, tickets, moderation, and server utilities.",
-        "ticket_commands": "Admins configure ticketing via `/ticket config`. Users/staff can close tickets via `/ticket close` or button.",
-        "ai_features": "Use `/ai chat` for direct AI assistance, `/ai usage` to check daily token quotas, or `/ai keys` to configure custom API keys.",
+        "ticket_commands": "Admins set up tickets with `/ticket setup`. Members and staff close a ticket with `/ticket close` or the Close button.",
+        "ai_features": "Use `/ai chat` for direct AI help, `/ai usage` to check the daily AI usage, and `/ai config` for AI settings and your own API keys.",
         "moderation_commands": "Moderation commands include `/warn`, `/timeout`, `/kick`, `/ban`, `/nuke`, `/slowmode`, `/dehoist`, `/autolog`, `/modlogs`.",
-        "music_and_games": "Stream music with `/play`, `/queue`, `/nowplaying`, `/skip`, `/volume`, `/loop`. Server games include `/counting`.",
+        "music_and_games": "Stream music with `/play`, `/queue`, `/skip` and `/music`. Server games include `/counting`.",
     }
 
     return {
@@ -230,29 +193,25 @@ async def search_faq(ctx: ToolContext, query: str) -> Dict[str, Any]:
     subagent="support",
 )
 async def get_ticket_info(ctx: ToolContext) -> Dict[str, Any]:
-    """Returns metadata for the current ticket channel."""
-    if not ctx.guild or not isinstance(ctx.channel, discord.TextChannel):
-        return {"error": "Must be called within a server text channel."}
-
-    if not ctx.db:
-        return {"error": "Database manager unavailable."}
-
+    """Returns metadata for the current ticket."""
+    if not ctx.guild or not ctx.db:
+        return {"error": "This tool only works inside a ticket."}
     try:
         ticket = await ctx.db.get_ticket_by_channel(ctx.channel.id)
         if not ticket:
-            return {"error": "This channel is not registered as an active ticket in the database."}
-
-        cfg = await ctx.db.get_ticket_config(ctx.guild.id)
+            return {"error": "This channel is not a ticket."}
+        cfg = await ctx.db.get_module_config("tickets", ctx.guild.id)
         return {
             "status": "success",
-            "ticket_channel_id": ctx.channel.id,
-            "creator_user_id": ticket["user_id"],
+            "ticket_channel_id": str(ctx.channel.id),
+            "creator_user_id": str(ticket["user_id"]),
             "ticket_status": ticket["status"],
+            "topic": ticket.get("topic"),
+            "claimed_by": str(ticket["claimed_by"]) if ticket.get("claimed_by") else None,
             "ai_active": ticket["ai_active"],
             "created_at": str(ticket["created_at"]),
-            "auto_close_seconds": cfg["auto_close_seconds"] if cfg else 300,
-            "staff_role_id": cfg["staff_role_id"] if cfg else None,
+            "staff_role_id": str(cfg["staff_role_id"]) if cfg.get("staff_role_id") else None,
         }
     except Exception as e:
         logger.error(f"[ticket_tools.get_ticket_info] Error fetching ticket info: {e}")
-        return {"error": f"Failed to retrieve ticket info: {str(e)}"}
+        return {"error": "Couldn't read this ticket right now."}

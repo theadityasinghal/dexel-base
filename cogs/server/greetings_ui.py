@@ -1,671 +1,421 @@
-import asyncio
-from typing import Optional, Dict, Any, List
+"""`/greetings` panel, built on utils.modules.panel.
+
+Pages: home, Settings (what's on, channels, auto role), Welcome, Goodbye and Welcome DM (what each card says, its
+picture, a Test button) and Placeholders (the tokens a message can use).
+"""
+
+from typing import Any, Dict, List, Optional
+
 import discord
 from discord.ext import commands
 
-from config import config
-from utils.image_generator import ImageGenerator
-from utils.ui import (
-    COLOR_DEFAULT,
-    ModernV2LayoutView,
-    create_card,
-    create_v2_card_view,
-    create_v2_card_container,
-    EMOJI_REPLY,
-    EMOJI_REPLYCONT,
+from utils import theme as _theme
+from utils.modules.panel import SetupPanel, nav_row, settings_grid
+from utils.modules.specs.greetings import POST_PERMS
+from utils.modules.stage import missing_channel_perms
+from utils.theme import GREETINGS as THEME
+from utils.ui import ModernModal, icon_button as _icon_button
+
+SIDES = {
+    "join": {"name": "Welcome", "noun": "welcome", "icon": "hand", "anim": "wave"},
+    "leave": {"name": "Goodbye", "noun": "goodbye", "icon": "door", "anim": "door"},
+    "dm": {"name": "Welcome DM", "noun": "welcome DM", "icon": "mail", "anim": "mug"},
+}
+
+PLACEHOLDERS = (
+    ("Member", (
+        "`{mention}` mentions the member",
+        "`{username}` their username",
+        "`{display_name}` their server name",
+        "`{user_id}` their ID",
+        "`{created_at}` when the account was made",
+        "`{account_age}` account age in days",
+        "`{joined_at}` the day they joined",
+    )),
+    ("Server", (
+        "`{server}` server name",
+        "`{server_id}` server ID",
+        "`{server_icon}` a link to the server icon",
+        "`{server_owner}` and `{server_owner_mention}` the owner",
+        "`{rules_channel}` the rules channel",
+        "`{member_count}` member count, `{member_count_ordinal}` as 22nd",
+        "`{boost_count}` boosts, `{boost_tier}` boost level",
+    )),
+    ("Welcome and welcome DM", (
+        "`{inviter}` and `{inviter_mention}` who invited them",
+        "`{inviter_invites}` how many people the inviter brought",
+    )),
+    ("Goodbye", (
+        "`{joined_duration}` how long they were in the server",
+    )),
 )
 
+FRIENDLY = {
+    "join_enabled": "Welcome messages",
+    "leave_enabled": "Goodbye messages",
+    "dm_enabled": "Welcome DM",
+    "join_card_enabled": "Welcome picture",
+    "leave_card_enabled": "Goodbye picture",
+    "dm_card_enabled": "Welcome DM picture",
+}
 
-# --- Generic Config Text Modal ---
-class GreetingsConfigModal(discord.ui.Modal):
-    def __init__(self, title: str, label: str, default_val: str, field_key: str, parent_view: Any, placeholder: str = ""):
-        super().__init__(title=title[:45])
-        self.field_key = field_key
-        self.parent_view = parent_view
-        self.input_field = discord.ui.TextInput(
-            label=label[:45],
-            style=discord.TextStyle.paragraph if len(default_val) > 40 or field_key.endswith("_message") else discord.TextStyle.short,
-            default=default_val,
-            placeholder=placeholder or "Enter value...",
-            max_length=1000,
-            required=False,
+
+# --- themed helpers --------------------------------------------------------------------------------
+
+def icon(name: str) -> Any:
+    return _theme.icon(THEME, name)
+
+
+def anim(word: str) -> Any:
+    """The greetings icon for a word, inside text."""
+    return _theme.emoji(THEME, word, animated=True)
+
+
+def icon_button(label: str, icon_name: str, style: discord.ButtonStyle = discord.ButtonStyle.secondary,
+                callback: Any = None, **kwargs: Any) -> discord.ui.Button:
+    return _icon_button(label, icon_name, style, callback, theme=THEME, **kwargs)
+
+
+def working_line(text: str) -> discord.ui.TextDisplay:
+    return discord.ui.TextDisplay(f"{_theme.loading(THEME)} **{text}**")
+
+
+def lock(view: discord.ui.LayoutView) -> discord.ui.LayoutView:
+    for item in view.walk_children():
+        if isinstance(item, (discord.ui.Button, discord.ui.Select)) and getattr(item, "url", None) is None:
+            item.disabled = True
+    return view
+
+
+def _short(text: Optional[str], limit: int = 120) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+# --- editors -----------------------------------------------------------------------------------------
+
+class MessageModal(ModernModal):
+    """Every word of one card: the message line, heading, text and small line."""
+
+    def __init__(self, panel: "GreetingsSetupPanel", side: str):
+        super().__init__(title=f"{SIDES[side]['name']} card")
+        from cogs.server.greetings import DEFAULT_TEXT
+
+        self.panel, self.side = panel, side
+        cfg = panel.cfg
+        self.text = discord.ui.TextInput(
+            label="Message line", style=discord.TextStyle.paragraph, max_length=2000, required=False,
+            default=(cfg.get(f"{side}_text") if cfg.get(f"{side}_text") is not None else DEFAULT_TEXT[side])[:2000],
+            placeholder="Shown first. {mention} pings the member.",
         )
-        self.add_item(self.input_field)
+        self.title_input = discord.ui.TextInput(
+            label="Heading", max_length=256, required=False, default=(cfg.get(f"{side}_title") or "")[:256],
+            placeholder="Welcome to {server}!" if side != "leave" else "Goodbye from {server}",
+        )
+        self.body = discord.ui.TextInput(
+            label="Text", style=discord.TextStyle.paragraph, max_length=3000, required=False,
+            default=(cfg.get(f"{side}_description") or "")[:3000], placeholder="Read the rules in {rules_channel}.",
+        )
+        self.footer = discord.ui.TextInput(
+            label="Small line", max_length=500, required=False, default=(cfg.get(f"{side}_footer") or "")[:500],
+            placeholder="You are our {member_count_ordinal} member",
+        )
+        for item in (self.text, self.title_input, self.body, self.footer):
+            self.add_item(item)
 
-    async def on_submit(self, interaction: discord.Interaction):
-        val = self.input_field.value.strip()
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        s = self.side
+        await self.panel.save(
+            interaction, f"{SIDES[s]['name']} card saved.",
+            **{
+                f"{s}_text": self.text.value.strip(),
+                f"{s}_title": self.title_input.value.strip(),
+                f"{s}_description": self.body.value.strip(),
+                f"{s}_footer": self.footer.value.strip(),
+            },
+        )
 
-        # Validate hex color inputs
-        if self.field_key.endswith("_accent_color"):
-            clean = val.lstrip("#")
-            if len(clean) != 6 or not all(c in "0123456789abcdefABCDEF" for c in clean):
-                val = "#5865F2" if "join" in self.field_key else "#ED4245"
-            else:
-                val = f"#{clean.upper()}"
 
-        self.parent_view.data[self.field_key] = val
-        
-        db = await self.parent_view.get_db()
-        if db:
-            await db.update_greetings_config(self.parent_view.guild.id, **{self.field_key: val})
-            self.parent_view.invalidate_cache()
+# --- the panel ---------------------------------------------------------------------------------------
 
-        await self.parent_view.update_view(interaction)
+class GreetingsSetupPanel(SetupPanel):
+    module = "greetings"
+    title = "Greetings"
+    theme = THEME
+    about = (
+        "When someone joins, Dexel posts a welcome card with a picture of them in the welcome channel.",
+        "When someone leaves, Dexel can post a goodbye card too.",
+        "Dexel can also DM new members their own welcome card.",
+        "Placeholders like `{mention}` and `{server}` fill in the words.",
+        "An auto role can be given to every new member.",
+    )
 
-    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
-        import logging
-        logging.getLogger("dexel.greetings").error(f"Error in GreetingsConfigModal: {error}", exc_info=error)
+    def __init__(self, bot: Any, author_id: int, guild: discord.Guild, cfg: Dict[str, Any]):
+        self.working: Optional[str] = None
+        super().__init__(bot, author_id, guild, cfg)
+
+    def header(self, status: str, page: Optional[str] = None) -> discord.ui.Item:
+        title = f"{self.title} Setup" + (f": {page}" if page else "")
+        word = {"Welcome": "wave", "Goodbye": "door", "Welcome DM": "mug"}.get(page or "", "wave")
+        return discord.ui.TextDisplay(f"## {anim(word)} {title}\n{status}")
+
+    def render(self) -> None:
+        super().render()
+        if self.working:
+            container = self.children[0]
+            container.add_item(working_line(self.working))
+            lock(self)
+
+    # --- text ---
+    def _missing(self, cid: Any, picture: bool = True) -> list:
+        if not cid:
+            return []
+        perms = POST_PERMS if picture else ("view_channel", "send_messages")
+        return missing_channel_perms(self.guild, self.guild.get_channel(int(cid)), perms)
+
+    def status(self) -> str:
+        c = self.cfg
+        join = c.get("join_channel_id") if c.get("join_enabled") else None
+        leave = c.get("leave_channel_id") if c.get("leave_enabled") else None
+        dm = bool(c.get("dm_enabled"))
+        if not self.ready:
+            return "**Greetings are not set up.** Use 1-click setup, or pick a welcome channel in Settings."
+        for side, cid in (("join", join), ("leave", leave)):
+            missing = self._missing(cid, bool(c.get(f"{side}_card_enabled", True)))
+            if missing:
+                return f"**Dexel can't post in <#{cid}>.** Missing: {', '.join(p.label for p in missing)}."
+        parts = ([f"welcomes in <#{join}>"] if join else []) + ([f"goodbyes in <#{leave}>"] if leave else []) \
+            + (["a welcome DM"] if dm else [])
+        if not parts:
+            return (f"**Greetings are {'on' if c.get('enabled') else 'off'}, but every message is off.** "
+                    "Turn one on in Welcome, Goodbye or Welcome DM.")
+        posts = ", ".join(parts[:-1]) + (" and " if len(parts) > 1 else "") + parts[-1]
+        if c.get("enabled"):
+            return f"**Greetings are on.** Dexel sends {posts}."
+        return f"**Greetings are off.** Turn them on to send {posts}."
+
+    def _side_status(self, side: str) -> str:
+        c, s = self.cfg, SIDES[side]
+        if not c.get(f"{side}_enabled"):
+            return f"**{s['name']} is off.** Turn it on below."
+        if side == "dm":
+            where = "in each new member's DMs"
+        else:
+            cid = c.get(f"{side}_channel_id")
+            if not cid:
+                return f"**{s['name']} has no channel.** Pick one below."
+            where = f"in <#{cid}>"
+        if not c.get("enabled"):
+            return f"**Greetings are off,** so nothing is sent {where} yet."
+        return f"**{s['name']} is on.** Cards are sent {where}."
+
+    # --- pages ---
+    def page_home(self) -> List[Any]:
+        return [
+            self.header(self.status()),
+            self.about_block(),
+            discord.ui.Separator(visible=True),
+            nav_row(
+                self.page_button("Settings", "settings", "settings",
+                                 discord.ButtonStyle.secondary if not self.ready else discord.ButtonStyle.primary),
+                self.gate_button(),
+                self.more_button(),
+            ),
+            nav_row(
+                self.page_button("Welcome", "hand", "join"),
+                self.page_button("Goodbye", "door", "leave"),
+                self.page_button("Welcome DM", "mail", "dm"),
+                icon_button("Preview mine", "eye", callback=self._preview),
+            ),
+            self.casual_row(),
+        ]
+
+    def page_settings(self) -> List[Any]:
+        news = (discord.ChannelType.text, discord.ChannelType.news)
+        return [
+            self.header(self.status(), page="Settings"),
+            *settings_grid([
+                ("Welcome messages", self.fmt("join_enabled"), self.edit_button("join_enabled")),
+                ("Welcome channel", self.fmt("join_channel_id"), None),
+                ("Goodbye messages", self.fmt("leave_enabled"), self.edit_button("leave_enabled")),
+                ("Goodbye channel", self.fmt("leave_channel_id"), None),
+                ("Welcome DM", self.fmt("dm_enabled"), self.edit_button("dm_enabled")),
+                ("Auto role", self.fmt("auto_role_id"), None),
+            ], THEME),
+            discord.ui.Separator(visible=True),
+            self.channel_select("join_channel_id", "Welcome channel", news),
+            self.channel_select("leave_channel_id", "Goodbye channel", news),
+            self.role_select("auto_role_id", "Auto role (given to every new member)"),
+            self.nav_row(),
+        ]
+
+    def _words(self, side: str) -> str:
+        from cogs.server.greetings import DEFAULT_TEXT
+
+        c = self.cfg
+        text = c.get(f"{side}_text")
+        line = _short(text, 90) if text else ("Nothing" if text == "" else f"Default: {DEFAULT_TEXT[side]}")
+        extra = [x for x in (c.get(f"{side}_title"), c.get(f"{side}_description"), c.get(f"{side}_footer")) if x]
+        return line + (f"\n-# Plus {len(extra)} more part{'s' if len(extra) != 1 else ''}: "
+                       f"{_short(' / '.join(extra), 80)}" if extra else "")
+
+    def _message_page(self, side: str) -> List[Any]:
+        c, s = self.cfg, SIDES[side]
+        rows = [
+            (s["name"], self.fmt(f"{side}_enabled"), self.edit_button(f"{side}_enabled")),
+            ("Words", self._words(side),
+             icon_button("Edit", "edit", callback=lambda i, k=side: self._open_words(i, k))),
+            ("Picture", ("On" if c.get(f"{side}_card_enabled", True) else "Off"),
+             self.edit_button(f"{side}_card_enabled")),
+        ]
+        items: List[Any] = [self.header(self._side_status(side), page=s["name"]), *settings_grid(rows, THEME)]
+        if side != "dm":
+            items.append(self.channel_select(f"{side}_channel_id", f"{s['name']} channel",
+                                             (discord.ChannelType.text, discord.ChannelType.news)))
+        items += [
+            discord.ui.Separator(visible=True),
+            self.nav_row(
+                icon_button(f"Test {s['noun']}", "test", callback=lambda i, k=side: self._test(i, k)),
+                self.page_button("Placeholders", "info", "placeholders"),
+            ),
+        ]
+        return items
+
+    def page_join(self) -> List[Any]:
+        return self._message_page("join")
+
+    def page_leave(self) -> List[Any]:
+        return self._message_page("leave")
+
+    def page_dm(self) -> List[Any]:
+        return self._message_page("dm")
+
+    def page_placeholders(self) -> List[Any]:
+        items: List[Any] = [self.header("**Use these in any part of a card.** "
+                                        "Dexel fills them in when the card is sent.", page="Placeholders")]
+        for heading, lines in PLACEHOLDERS:
+            items.append(discord.ui.TextDisplay(f"**{heading}**\n" + "\n".join(lines)))
+        items += [discord.ui.Separator(visible=True), self.nav_row()]
+        return items
+
+    # --- results ---
+    def describe_change(self, key: str) -> str:
+        value = self.cfg.get(key)
+        if key in FRIENDLY:
+            return f"{FRIENDLY[key]} {'on' if value else 'off'}."
+        if key in ("join_channel_id", "leave_channel_id"):
+            name = "Welcome" if key.startswith("join") else "Goodbye"
+            return f"{name} channel set to <#{value}>." if value else f"{name} channel cleared."
+        if key == "auto_role_id":
+            return f"New members get <@&{value}>." if value else "Auto role cleared."
+        return super().describe_change(key)
+
+    async def after_save(self, interaction: discord.Interaction, values: Dict[str, Any]) -> None:
+        for key in ("join_channel_id", "leave_channel_id"):
+            cid = values.get(key)
+            missing = self._missing(cid, bool(self.cfg.get(f"{key.split('_')[0]}_card_enabled", True)))
+            if missing:
+                await self.send_result(
+                    interaction,
+                    f"Dexel can't post in <#{cid}> yet. Missing: {', '.join(p.label for p in missing)}.",
+                    ok=False,
+                )
+        role_id = values.get("auto_role_id")
+        role = self.guild.get_role(int(role_id)) if role_id and hasattr(self.guild, "get_role") else None
+        me = getattr(self.guild, "me", None)
+        if role is not None and me is not None:
+            if role.managed or role >= me.top_role or not me.guild_permissions.manage_roles:
+                await self.send_result(
+                    interaction,
+                    f"Dexel can't give {role.mention} yet. It needs Manage Roles and a role above it.",
+                    ok=False,
+                )
+
+    # --- working state ---
+    async def _show_working(self, interaction: discord.Interaction, text: str) -> None:
+        self.working = text
+        self.render()
         try:
-            err_view = create_v2_card_view(
-                title="Configuration Error",
-                description="An error occurred while saving your greetings configuration. Please try again.",
-                accent_color=COLOR_DEFAULT,
-            )
+            await self._edit(interaction)
+        except discord.HTTPException:
             if not interaction.response.is_done():
-                await interaction.response.send_message(view=err_view, ephemeral=True)
-            else:
-                await interaction.followup.send(view=err_view, ephemeral=True)
-        except Exception:
+                await interaction.response.defer()
+
+    async def _stop_working(self, interaction: discord.Interaction, **kwargs: Any) -> None:
+        self.working = None
+        self.render()
+        try:
+            await interaction.edit_original_response(view=self, **kwargs)
+        except discord.HTTPException:
             pass
 
+    # --- actions ---
+    async def _open_words(self, interaction: discord.Interaction, side: str) -> None:
+        await interaction.response.send_modal(MessageModal(self, side))
 
-# --- Base Configuration View ---
-class BaseGreetingsView(ModernV2LayoutView):
-    def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild, data: Dict[str, Any]):
-        super().__init__(timeout=600.0)
-        self.bot = bot
-        self.author_id = author_id
-        self.guild = guild
-        self.data = dict(data)
+    async def _preview(self, interaction: discord.Interaction) -> None:
+        """Your own welcome, goodbye and welcome DM cards, privately, exactly as they would be sent."""
+        from cogs.server.greetings import avatar_bytes, build_greeting_view, greeting_picture, \
+            resolve_greeting_placeholders
 
-    def invalidate_cache(self) -> None:
-        """Invalidate the Greeting cog's in-memory TTL config cache."""
-        cog = self.bot.get_cog("Greeting")
-        if cog and hasattr(cog, "invalidate_config_cache"):
-            cog.invalidate_config_cache(self.guild.id)
-
-    async def get_db(self) -> Any:
-        if hasattr(self.bot, "get_db"):
-            return await self.bot.get_db()
-        db = getattr(self.bot, "db_manager", None)
-        if not db and getattr(self.bot, "supabase_db", None):
-            from utils.db import DatabaseManager
-            db = DatabaseManager(self.bot.supabase_db)
-        return db
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.author_id:
-            await interaction.response.send_message("Only the admin configuring greetings can use these controls.", ephemeral=True)
-            return False
-        return True
-
-    def _hex_to_color(self, hex_str: str, default: discord.Color) -> discord.Color:
-        try:
-            clean_hex = hex_str.lstrip("#")
-            return discord.Color(int(clean_hex, 16))
-        except Exception:
-            return default
-
-    async def update_view(self, interaction: discord.Interaction):
-        db = await self.get_db()
-        if db:
-            self.data = await db.get_greetings_config(self.guild.id)
-        
-        self.build_components()
-
-        if interaction.response.is_done():
-            if getattr(interaction, "message", None):
-                await interaction.message.edit(view=self)
-            else:
-                await interaction.edit_original_response(view=self)
-        else:
-            await interaction.response.edit_message(view=self)
-
-    async def on_timeout(self) -> None:
-        """Disable buttons/selects when the dashboard view expires."""
-        for item in self.children:
-            if hasattr(item, "disabled"):
-                item.disabled = True
-            elif isinstance(item, discord.ui.Container):
-                for sub_item in item.children:
-                    if hasattr(sub_item, "disabled"):
-                        sub_item.disabled = True
-                    elif isinstance(sub_item, discord.ui.ActionRow):
-                        for comp in sub_item.children:
-                            if hasattr(comp, "disabled"):
-                                comp.disabled = True
-
-    def build_components(self):
-        pass
-
-    async def get_embed(self) -> None:
-        """Legacy compatibility hook."""
-        return None
-
-
-# --- 1. Main Overview Control Panel ---
-class GreetingMainDashboardView(BaseGreetingsView):
-    """Main panel displaying summary of Join and Leave settings in Components V2."""
-
-    def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild, data: Dict[str, Any]):
-        super().__init__(bot, author_id, guild, data)
-        self.build_components()
-
-    def build_components(self):
-        self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-
-        header_text = f"### 👋 Greetings Control Panel — {self.guild.name}"
-        if self.guild.icon:
-            container.add_item(
-                discord.ui.Section(
-                    discord.ui.TextDisplay(header_text),
-                    accessory=discord.ui.Thumbnail(self.guild.icon.url),
-                )
-            )
-        else:
-            container.add_item(discord.ui.TextDisplay(header_text))
-
-        container.add_item(discord.ui.Separator(visible=True))
-
-        join_ch = f"<#{self.data['join_channel_id']}>" if self.data.get('join_channel_id') else "*Disabled*"
-        leave_ch = f"<#{self.data['leave_channel_id']}>" if self.data.get('leave_channel_id') else "*Disabled*"
-
-        roles = [f"<@&{r}>" for r in self.data.get('auto_roles', [])]
-        roles_str = ", ".join(roles) if roles else "None"
-
-        overview_text = (
-            f"**Join (Welcome) Overview**\n"
-            f"{EMOJI_REPLYCONT} **Channel**: {join_ch}\n"
-            f"{EMOJI_REPLYCONT} **Format**: `{self.data.get('join_format', 'basic').upper()}`\n"
-            f"{EMOJI_REPLYCONT} **Accent Color**: `{self.data.get('join_accent_color', '#5865F2')}`\n"
-            f"{EMOJI_REPLYCONT} **Ping Placement**: `{self.data.get('join_ping_mode', 'outside').upper()}`\n"
-            f"{EMOJI_REPLYCONT} **Auto-Delete**: `{self.data.get('join_auto_delete_sec', 0)}s`\n"
-            f"{EMOJI_REPLY} **Auto-Roles**: {roles_str}\n\n"
-            f"**Leave (Goodbye) Overview**\n"
-            f"{EMOJI_REPLYCONT} **Channel**: {leave_ch}\n"
-            f"{EMOJI_REPLYCONT} **Format**: `{self.data.get('leave_format', 'basic').upper()}`\n"
-            f"{EMOJI_REPLYCONT} **Accent Color**: `{self.data.get('leave_accent_color', '#ED4245')}`\n"
-            f"{EMOJI_REPLY} **Ping Placement**: `{self.data.get('leave_ping_mode', 'none').upper()}`"
-        )
-        container.add_item(discord.ui.TextDisplay(overview_text))
-        container.add_item(discord.ui.Separator(visible=True))
-
-        row = discord.ui.ActionRow()
-        btn_join = discord.ui.Button(label="Configure Join Greetings", style=discord.ButtonStyle.primary, emoji="📥")
-        btn_join.callback = self._open_join_config
-        row.add_item(btn_join)
-
-        btn_leave = discord.ui.Button(label="Configure Leave Greetings", style=discord.ButtonStyle.secondary, emoji="📤")
-        btn_leave.callback = self._open_leave_config
-        row.add_item(btn_leave)
-
-        container.add_item(row)
-        container.add_item(discord.ui.Separator(visible=True))
-        container.add_item(discord.ui.TextDisplay("-# Click 'Configure Join' or 'Configure Leave' to customize templates and test previews"))
-        self.add_item(container)
-
-    async def _open_join_config(self, interaction: discord.Interaction):
-        join_view = JoinConfigView(self.bot, self.author_id, self.guild, self.data)
-        await interaction.response.edit_message(view=join_view)
-
-    async def _open_leave_config(self, interaction: discord.Interaction):
-        leave_view = LeaveConfigView(self.bot, self.author_id, self.guild, self.data)
-        await interaction.response.edit_message(view=leave_view)
-
-
-# --- 2. Dedicated Join Configuration Panel ---
-class JoinConfigView(BaseGreetingsView):
-    """Detailed Components V2 configuration panel for all Join (Welcome) settings."""
-
-    def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild, data: Dict[str, Any]):
-        super().__init__(bot, author_id, guild, data)
-        self.image_gen = ImageGenerator()
-        self.build_components()
-
-    def build_components(self):
-        self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-
-        join_ch = f"<#{self.data['join_channel_id']}>" if self.data.get('join_channel_id') else "*Disabled*"
-        join_msg = self.data.get('join_message') or config.DEFAULT_JOIN_MESSAGE
-
-        header_text = (
-            f"### 📥 Join (Welcome) Configuration — {self.guild.name}\n"
-            f"{EMOJI_REPLYCONT} **Target Channel**: {join_ch}\n"
-            f"{EMOJI_REPLYCONT} **Format**: `{self.data.get('join_format', 'basic').upper()}`\n"
-            f"{EMOJI_REPLYCONT} **Accent Color**: `{self.data.get('join_accent_color', '#5865F2')}`\n"
-            f"{EMOJI_REPLYCONT} **Ping Mode**: `{self.data.get('join_ping_mode', 'outside').upper()}`\n"
-            f"{EMOJI_REPLY} **Auto-Delete**: `{self.data.get('join_auto_delete_sec', 0)}s`\n\n"
-            f"**Current Message Template**:\n_{join_msg}_"
-        )
-        container.add_item(discord.ui.TextDisplay(header_text))
-        container.add_item(discord.ui.Separator(visible=True))
-
-        # Row 0: Join Channel Select
-        row0 = discord.ui.ActionRow()
-        join_select = discord.ui.ChannelSelect(
-            placeholder="Select Join (Welcome) Text Channel...",
-            channel_types=[discord.ChannelType.text],
-            min_values=0,
-            max_values=1,
-        )
-        join_select.callback = self._on_join_channel_selected
-        row0.add_item(join_select)
-        container.add_item(row0)
-
-        # Row 1: Auto-Roles Select
-        row1 = discord.ui.ActionRow()
-        role_select = discord.ui.RoleSelect(
-            placeholder="Select Auto-Roles upon Join (Max 3)...",
-            min_values=0,
-            max_values=3,
-        )
-        role_select.callback = self._on_auto_roles_selected
-        row1.add_item(role_select)
-        container.add_item(row1)
-
-        # Row 2: Format, Edit Message, Accent Color
-        row2 = discord.ui.ActionRow()
-        curr_fmt = self.data.get("join_format", "basic")
-        btn_fmt = discord.ui.Button(
-            label=f"Format: {curr_fmt.upper()}",
-            style=discord.ButtonStyle.primary if curr_fmt == "embed" else discord.ButtonStyle.secondary,
-        )
-        btn_fmt.callback = self._toggle_format
-        row2.add_item(btn_fmt)
-
-        btn_msg = discord.ui.Button(label="Edit Join Message", style=discord.ButtonStyle.secondary, emoji="✏️")
-        btn_msg.callback = self._edit_message
-        row2.add_item(btn_msg)
-
-        btn_color = discord.ui.Button(label=f"Color: {self.data.get('join_accent_color', '#5865F2')}", style=discord.ButtonStyle.secondary, emoji="🎨")
-        btn_color.callback = self._edit_color
-        row2.add_item(btn_color)
-        container.add_item(row2)
-
-        # Row 3: Ping Placement, Auto-Delete & Test Greeting Button
-        row3 = discord.ui.ActionRow()
-        ping_mode = self.data.get("join_ping_mode", "outside")
-        ping_labels = {"outside": "Ping: OUTSIDE", "inside": "Ping: INSIDE", "none": "Ping: NONE"}
-        btn_ping = discord.ui.Button(
-            label=ping_labels.get(ping_mode, "Ping: OUTSIDE"),
-            style=discord.ButtonStyle.success if ping_mode == "outside" else (discord.ButtonStyle.primary if ping_mode == "inside" else discord.ButtonStyle.secondary),
-        )
-        btn_ping.callback = self._cycle_ping_mode
-        row3.add_item(btn_ping)
-
-        del_sec = self.data.get("join_auto_delete_sec", 0)
-        del_label = f"Auto-Delete: {del_sec}s" if del_sec > 0 else "Auto-Delete: OFF"
-        btn_del = discord.ui.Button(
-            label=del_label,
-            style=discord.ButtonStyle.primary if del_sec > 0 else discord.ButtonStyle.secondary,
-        )
-        btn_del.callback = self._cycle_auto_delete
-        row3.add_item(btn_del)
-
-        btn_test = discord.ui.Button(label="Test Welcome Message", style=discord.ButtonStyle.success, emoji="🧪")
-        btn_test.callback = self._test_join_greeting
-        row3.add_item(btn_test)
-        container.add_item(row3)
-
-        # Row 4: Disable & Back Button
-        row4 = discord.ui.ActionRow()
-        btn_disable = discord.ui.Button(label="Disable Join Greetings", style=discord.ButtonStyle.danger, emoji="✖️")
-        btn_disable.callback = self._disable_join_greetings
-        row4.add_item(btn_disable)
-
-        btn_back = discord.ui.Button(label="Back to Overview", style=discord.ButtonStyle.secondary, emoji="↩️")
-        btn_back.callback = self._back_to_main
-        row4.add_item(btn_back)
-        container.add_item(row4)
-
-        container.add_item(discord.ui.Separator(visible=True))
-        container.add_item(discord.ui.TextDisplay("-# Click 'Test Welcome Message' to see an instant real-time preview"))
-        self.add_item(container)
-
-    # --- Callbacks ---
-    async def _on_join_channel_selected(self, interaction: discord.Interaction):
-        select = interaction.data.get("values", [])
-        ch_id = int(select[0]) if select else None
-        db = await self.get_db()
-        if db:
-            await db.update_greetings_config(self.guild.id, join_channel_id=ch_id)
-            self.invalidate_cache()
-        await self.update_view(interaction)
-
-    async def _on_auto_roles_selected(self, interaction: discord.Interaction):
-        select = interaction.data.get("values", [])
-        roles = [int(r) for r in select]
-        db = await self.get_db()
-        if db:
-            await db.update_greetings_config(self.guild.id, auto_roles=roles)
-            self.invalidate_cache()
-        await self.update_view(interaction)
-
-    async def _disable_join_greetings(self, interaction: discord.Interaction):
-        db = await self.get_db()
-        if db:
-            await db.update_greetings_config(self.guild.id, join_channel_id=None)
-            self.invalidate_cache()
-        await self.update_view(interaction)
-
-    async def _toggle_format(self, interaction: discord.Interaction):
-        new_fmt = "embed" if self.data.get("join_format", "basic") == "basic" else "basic"
-        db = await self.get_db()
-        if db:
-            await db.update_greetings_config(self.guild.id, join_format=new_fmt)
-            self.invalidate_cache()
-        await self.update_view(interaction)
-
-    async def _edit_message(self, interaction: discord.Interaction):
-        modal = GreetingsConfigModal(
-            "Edit Join Message",
-            "Join Message Template",
-            self.data.get("join_message") or config.DEFAULT_JOIN_MESSAGE,
-            "join_message",
-            self,
-            placeholder="e.g., **{username}** just joined **{server}**! Check {rules_channel}.",
-        )
-        await interaction.response.send_modal(modal)
-
-    async def _edit_color(self, interaction: discord.Interaction):
-        modal = GreetingsConfigModal(
-            "Edit Join Accent Color",
-            "Hex Color Code (e.g., #5865F2)",
-            self.data.get("join_accent_color", "#5865F2"),
-            "join_accent_color",
-            self,
-            placeholder="#5865F2",
-        )
-        await interaction.response.send_modal(modal)
-
-    async def _cycle_ping_mode(self, interaction: discord.Interaction):
-        cycle = {"outside": "inside", "inside": "none", "none": "outside"}
-        new_ping = cycle.get(self.data.get("join_ping_mode", "outside"), "outside")
-        db = await self.get_db()
-        if db:
-            await db.update_greetings_config(self.guild.id, join_ping_mode=new_ping)
-            self.invalidate_cache()
-        await self.update_view(interaction)
-
-    async def _cycle_auto_delete(self, interaction: discord.Interaction):
-        cycle = [0, 5, 10, 30, 60]
-        curr_del = self.data.get("join_auto_delete_sec", 0)
-        try:
-            curr_idx = cycle.index(curr_del)
-            new_del = cycle[(curr_idx + 1) % len(cycle)]
-        except ValueError:
-            new_del = 0
-
-        db = await self.get_db()
-        if db:
-            await db.update_greetings_config(self.guild.id, join_auto_delete_sec=new_del)
-            self.invalidate_cache()
-        await self.update_view(interaction)
-
-    async def _test_join_greeting(self, interaction: discord.Interaction):
-        """Simulate and display a live preview of the Join (Welcome) greeting card and message."""
-        await interaction.response.defer(ephemeral=True)
-
-        from cogs.server.greetings import resolve_greeting_placeholders, apply_placeholders
-
-        member = interaction.user if isinstance(interaction.user, discord.Member) else self.guild.get_member(interaction.user.id)
-        if not member:
-            await interaction.followup.send("Could not resolve member data for testing.", ephemeral=True)
+        member = interaction.user if isinstance(interaction.user, discord.Member) else None
+        if member is None:
+            await self.send_result(interaction, "Run this in the server to preview it.", ok=False)
             return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        avatar = await avatar_bytes(member)
+        placeholders = resolve_greeting_placeholders(member, self.guild, inviter_user=member, inviter_invites=3)
+        for side in ("join", "leave", "dm"):
+            file = await greeting_picture(self.cfg, side, member, avatar)
+            view = build_greeting_view(self.cfg, side, placeholders, file.filename if file else None, test=True)
+            try:
+                await interaction.followup.send(view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
+                                                **({"file": file} if file else {}))
+            except discord.HTTPException:
+                pass
 
-        # Resolve placeholders
-        placeholders = resolve_greeting_placeholders(
-            member=member,
-            guild=self.guild,
-            inviter_user=interaction.user,
-            inviter_invites=3,
-        )
+    async def _test(self, interaction: discord.Interaction, side: str) -> None:
+        from cogs.server.greetings import avatar_bytes, resolve_greeting_placeholders, send_greeting
 
-        msg_template = self.data.get("join_message") or config.DEFAULT_JOIN_MESSAGE
-        msg_text = apply_placeholders(msg_template, placeholders)
-
-        accent_color_hex = self.data.get("join_accent_color", "#5865F2")
-        accent_color = self._hex_to_color(accent_color_hex, COLOR_DEFAULT)
-
-        file: Optional[discord.File] = None
-        try:
-            buf = await asyncio.wait_for(
-                self.image_gen.generate_greeting_card(member, accent_color=accent_color_hex),
-                timeout=5.0,
-            )
-            file = discord.File(buf, filename="welcome_preview.png")
-        except Exception as e:
-            import logging
-            logging.getLogger("dexel.greetings").debug("Failed to generate welcome preview image: %s", e)
-
-        join_format = self.data.get("join_format", "basic")
-        header_prefix = "**[Test Mode] Join (Welcome) Greeting Preview:**\n"
-
-        if file:
-            embed = create_card(
-                title=f"Welcome to {self.guild.name}!",
-                description=f"{header_prefix}{msg_text}",
-                footer=f"{self.guild.name} • {placeholders['member_count_ordinal']} Member",
-                image_url="attachment://welcome_preview.png",
-                color=accent_color,
-            )
-            await interaction.followup.send(file=file, embed=embed, ephemeral=True)
-        else:
-            view = create_v2_card_view(
-                title=f"Welcome to {self.guild.name}!",
-                description=f"{header_prefix}{msg_text}",
-                footer=f"{self.guild.name} • {placeholders['member_count_ordinal']} Member",
-                accent_color=accent_color,
-            )
-            await interaction.followup.send(view=view, ephemeral=True)
-
-    async def _back_to_main(self, interaction: discord.Interaction):
-        main_view = GreetingMainDashboardView(self.bot, self.author_id, self.guild, self.data)
-        await interaction.response.edit_message(view=main_view)
-
-
-# --- 3. Dedicated Leave Configuration Panel ---
-class LeaveConfigView(BaseGreetingsView):
-    """Detailed Components V2 configuration panel for all Leave (Goodbye) settings."""
-
-    def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild, data: Dict[str, Any]):
-        super().__init__(bot, author_id, guild, data)
-        self.image_gen = ImageGenerator()
-        self.build_components()
-
-    def build_components(self):
-        self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-
-        leave_ch = f"<#{self.data['leave_channel_id']}>" if self.data.get('leave_channel_id') else "*Disabled*"
-        leave_msg = self.data.get('leave_message') or config.DEFAULT_LEAVE_MESSAGE
-
-        header_text = (
-            f"### 📤 Leave (Goodbye) Configuration — {self.guild.name}\n"
-            f"{EMOJI_REPLYCONT} **Target Channel**: {leave_ch}\n"
-            f"{EMOJI_REPLYCONT} **Format**: `{self.data.get('leave_format', 'basic').upper()}`\n"
-            f"{EMOJI_REPLYCONT} **Accent Color**: `{self.data.get('leave_accent_color', '#ED4245')}`\n"
-            f"{EMOJI_REPLY} **Ping Placement**: `{self.data.get('leave_ping_mode', 'none').upper()}`\n\n"
-            f"**Current Message Template**:\n_{leave_msg}_"
-        )
-        container.add_item(discord.ui.TextDisplay(header_text))
-        container.add_item(discord.ui.Separator(visible=True))
-
-        # Row 0: Leave Channel Select
-        row0 = discord.ui.ActionRow()
-        leave_select = discord.ui.ChannelSelect(
-            placeholder="Select Leave (Goodbye) Text Channel...",
-            channel_types=[discord.ChannelType.text],
-            min_values=0,
-            max_values=1,
-        )
-        leave_select.callback = self._on_leave_channel_selected
-        row0.add_item(leave_select)
-        container.add_item(row0)
-
-        # Row 1: Format, Edit Message, Accent Color
-        row1 = discord.ui.ActionRow()
-        curr_fmt = self.data.get("leave_format", "basic")
-        btn_fmt = discord.ui.Button(
-            label=f"Format: {curr_fmt.upper()}",
-            style=discord.ButtonStyle.primary if curr_fmt == "embed" else discord.ButtonStyle.secondary,
-        )
-        btn_fmt.callback = self._toggle_format
-        row1.add_item(btn_fmt)
-
-        btn_msg = discord.ui.Button(label="Edit Leave Message", style=discord.ButtonStyle.secondary, emoji="✏️")
-        btn_msg.callback = self._edit_message
-        row1.add_item(btn_msg)
-
-        btn_color = discord.ui.Button(label=f"Color: {self.data.get('leave_accent_color', '#ED4245')}", style=discord.ButtonStyle.secondary, emoji="🎨")
-        btn_color.callback = self._edit_color
-        row1.add_item(btn_color)
-        container.add_item(row1)
-
-        # Row 2: Ping Mode & Test Goodbye Button
-        row2 = discord.ui.ActionRow()
-        ping_mode = self.data.get("leave_ping_mode", "none")
-        ping_labels = {"none": "Ping: NONE", "inside": "Ping: INSIDE", "outside": "Ping: OUTSIDE"}
-        btn_ping = discord.ui.Button(
-            label=ping_labels.get(ping_mode, "Ping: NONE"),
-            style=discord.ButtonStyle.secondary,
-        )
-        btn_ping.callback = self._cycle_ping_mode
-        row2.add_item(btn_ping)
-
-        btn_test = discord.ui.Button(label="Test Goodbye Message", style=discord.ButtonStyle.danger, emoji="🧪")
-        btn_test.callback = self._test_leave_greeting
-        row2.add_item(btn_test)
-        container.add_item(row2)
-
-        # Row 3: Disable & Back Button
-        row3 = discord.ui.ActionRow()
-        btn_disable = discord.ui.Button(label="Disable Leave Greetings", style=discord.ButtonStyle.danger, emoji="✖️")
-        btn_disable.callback = self._disable_leave_greetings
-        row3.add_item(btn_disable)
-
-        btn_back = discord.ui.Button(label="Back to Overview", style=discord.ButtonStyle.secondary, emoji="↩️")
-        btn_back.callback = self._back_to_main
-        row3.add_item(btn_back)
-        container.add_item(row3)
-
-        container.add_item(discord.ui.Separator(visible=True))
-        container.add_item(discord.ui.TextDisplay("-# Click 'Test Goodbye Message' to see an instant real-time preview"))
-        self.add_item(container)
-
-    # --- Callbacks ---
-    async def _on_leave_channel_selected(self, interaction: discord.Interaction):
-        select = interaction.data.get("values", [])
-        ch_id = int(select[0]) if select else None
-        db = await self.get_db()
-        if db:
-            await db.update_greetings_config(self.guild.id, leave_channel_id=ch_id)
-            self.invalidate_cache()
-        await self.update_view(interaction)
-
-    async def _disable_leave_greetings(self, interaction: discord.Interaction):
-        db = await self.get_db()
-        if db:
-            await db.update_greetings_config(self.guild.id, leave_channel_id=None)
-            self.invalidate_cache()
-        await self.update_view(interaction)
-
-    async def _toggle_format(self, interaction: discord.Interaction):
-        new_fmt = "embed" if self.data.get("leave_format", "basic") == "basic" else "basic"
-        db = await self.get_db()
-        if db:
-            await db.update_greetings_config(self.guild.id, leave_format=new_fmt)
-            self.invalidate_cache()
-        await self.update_view(interaction)
-
-    async def _edit_message(self, interaction: discord.Interaction):
-        modal = GreetingsConfigModal(
-            "Edit Leave Message",
-            "Leave Message Template",
-            self.data.get("leave_message") or config.DEFAULT_LEAVE_MESSAGE,
-            "leave_message",
-            self,
-            placeholder="e.g., **{username}** has left **{server}**.",
-        )
-        await interaction.response.send_modal(modal)
-
-    async def _edit_color(self, interaction: discord.Interaction):
-        modal = GreetingsConfigModal(
-            "Edit Leave Accent Color",
-            "Hex Color Code (e.g., #ED4245)",
-            self.data.get("leave_accent_color", "#ED4245"),
-            "leave_accent_color",
-            self,
-            placeholder="#ED4245",
-        )
-        await interaction.response.send_modal(modal)
-
-    async def _cycle_ping_mode(self, interaction: discord.Interaction):
-        cycle = {"none": "inside", "inside": "outside", "outside": "none"}
-        new_ping = cycle.get(self.data.get("leave_ping_mode", "none"), "none")
-        db = await self.get_db()
-        if db:
-            await db.update_greetings_config(self.guild.id, leave_ping_mode=new_ping)
-            self.invalidate_cache()
-        await self.update_view(interaction)
-
-    async def _test_leave_greeting(self, interaction: discord.Interaction):
-        """Simulate and display a live preview of the Leave (Goodbye) greeting card and message."""
-        await interaction.response.defer(ephemeral=True)
-
-        from cogs.server.greetings import resolve_greeting_placeholders, apply_placeholders
-
-        member = interaction.user if isinstance(interaction.user, discord.Member) else self.guild.get_member(interaction.user.id)
-        if not member:
-            await interaction.followup.send("Could not resolve member data for testing.", ephemeral=True)
+        s = self.cfg
+        name = SIDES[side]
+        member = interaction.user if isinstance(interaction.user, discord.Member) else None
+        if member is None:
+            await self.send_result(interaction, "Run this in the server to test it.", ok=False)
             return
-
-        placeholders = resolve_greeting_placeholders(member=member, guild=self.guild)
-
-        msg_template = self.data.get("leave_message") or config.DEFAULT_LEAVE_MESSAGE
-        msg_text = apply_placeholders(msg_template, placeholders)
-
-        accent_color_hex = self.data.get("leave_accent_color", "#ED4245")
-        accent_color = self._hex_to_color(accent_color_hex, COLOR_DEFAULT)
-
-        file: Optional[discord.File] = None
-        try:
-            buf = await asyncio.wait_for(
-                self.image_gen.generate_greeting_card(member, accent_color=accent_color_hex),
-                timeout=5.0,
-            )
-            file = discord.File(buf, filename="leave_preview.png")
-        except Exception as e:
-            import logging
-            logging.getLogger("dexel.greetings").debug("Failed to generate leave preview image: %s", e)
-
-        leave_format = self.data.get("leave_format", "basic")
-        header_prefix = "**[Test Mode] Leave (Goodbye) Greeting Preview:**\n"
-
-        if file:
-            embed = create_card(
-                title=f"Goodbye from {self.guild.name}",
-                description=f"{header_prefix}{msg_text}",
-                footer=f"{self.guild.name} • Member #{placeholders['member_count']} (Test Preview)",
-                image_url="attachment://leave_preview.png",
-                color=accent_color,
-            )
-            await interaction.followup.send(file=file, embed=embed, ephemeral=True)
+        target: Any = member
+        if side != "dm":
+            cid = s.get(f"{side}_channel_id")
+            target = self.guild.get_channel(int(cid)) if cid else None
+            if target is None:
+                await self.send_result(interaction, f"Pick a {name['noun']} channel first.", ok=False)
+                return
+            missing = self._missing(cid, bool(s.get(f"{side}_card_enabled", True)))
+            if missing:
+                await self.send_result(interaction, f"Dexel can't post in {target.mention}. Missing: "
+                                                    f"{', '.join(p.label for p in missing)}.", ok=False)
+                return
+        await self._show_working(interaction, f"Sending a test {name['noun']}...")
+        if side == "leave":
+            placeholders = resolve_greeting_placeholders(member, self.guild)
         else:
-            view = create_v2_card_view(
-                title=f"Goodbye from {self.guild.name}",
-                description=f"{header_prefix}{msg_text}",
-                footer=f"{self.guild.name} • Member #{placeholders['member_count']} (Test Preview)",
-                accent_color=accent_color,
-            )
-            await interaction.followup.send(view=view, ephemeral=True)
-
-    async def _back_to_main(self, interaction: discord.Interaction):
-        main_view = GreetingMainDashboardView(self.bot, self.author_id, self.guild, self.data)
-        await interaction.response.edit_message(view=main_view)
+            placeholders = resolve_greeting_placeholders(member, self.guild, inviter_user=member, inviter_invites=3)
+        error = None
+        try:
+            await send_greeting(target, member, self.cfg, side, placeholders, await avatar_bytes(member), test=True)
+        except discord.Forbidden:
+            error = "Your DMs are closed, so Dexel couldn't send it." if side == "dm" else \
+                "Discord refused the test message. Check Dexel's permissions in that channel."
+        except discord.HTTPException as e:
+            error = f"Discord refused the test message ({e.status})."
+        await self._stop_working(interaction)
+        if error:
+            await self.send_result(interaction, error, ok=False)
+        else:
+            where = "your DMs" if side == "dm" else target.mention
+            await self.send_result(interaction, f"Test {name['noun']} sent to {where}.")
 
 
 async def setup(bot: commands.Bot) -> None:
+    """Empty setup hook to prevent cog loader errors if imported as extension."""
     pass

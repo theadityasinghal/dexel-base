@@ -90,6 +90,16 @@ MUSIC_AUTOCOMPLETE_MAX_RESULTS: int = 10
 # Seconds of voice inactivity before the player auto-disconnects
 MUSIC_IDLE_DISCONNECT_SECONDS: int = 300
 
+# Session autoplay keeps adding related songs for this long after it is turned on
+MUSIC_AUTOPLAY_SECONDS: int = 21600
+
+# Once nothing is playing, Dexel stays in the voice channel this long before leaving
+MUSIC_STAY_SECONDS: int = 600
+
+# Saved playlists per member, and songs per playlist — /playlist
+PLAYLISTS_MAX_PER_USER: int = 25
+PLAYLIST_MAX_SONGS: int = 500
+
 # Page size for music leaderboards and queue views
 MUSIC_LEADERBOARD_PAGE_SIZE: int = 10
 

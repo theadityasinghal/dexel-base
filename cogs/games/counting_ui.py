@@ -1,313 +1,196 @@
-import asyncio
-import logging
-from typing import Any, Dict, Optional
+"""`/counting setup` panel, built on utils.modules.panel.
+
+Config (the channel) goes through the counting spec; the game state (count, high score, last counter)
+is read with ``get_counting_state`` and changed with the game methods (``set_count_manually``, the
+cog's ``reset_game``).
+"""
+
+from typing import Any, Dict, List
+
 import discord
 from discord.ext import commands
 
-from utils.ui import (
-    COLOR_DEFAULT,
-    ModernV2LayoutView,
-    create_v2_card_view,
-    EMOJI_REPLY,
-    EMOJI_REPLYCONT,
-)
+from utils.modules.panel import SetupPanel, _get_db, send_result, settings_grid
+from utils.modules.specs.counting import COUNT_PERMS
+from utils.modules.stage import missing_channel_perms
+from utils.ui import ModernModal, confirm_in_place, icon_button
 
-logger = logging.getLogger("dexel.counting_ui")
+MAX_COUNT = 1_000_000_000
 
 
-class CountingSetCountModal(discord.ui.Modal, title="Set Current Count"):
-    def __init__(self, parent_view: "CountingDashboardView", current_val: int):
-        super().__init__()
-        self.parent_view = parent_view
-        self.input_field = discord.ui.TextInput(
-            label="Current Count (0 to 1,000,000,000)",
-            placeholder="e.g. 42 (the next expected number will be 43)",
-            default=str(current_val),
+async def _load(bot: Any, guild_id: int) -> Dict[str, Any]:
+    from cogs.games.counting import load_counting
+
+    return await load_counting(_get_db(bot), guild_id)
+
+
+class SetCountModal(ModernModal):
+    def __init__(self, panel: "CountingSetupPanel"):
+        super().__init__(title="Set the count")
+        self.panel = panel
+        self.input = discord.ui.TextInput(
+            label="Current count",
+            placeholder=f"0 to {MAX_COUNT:,}. The next number is one more.",
+            default=str(panel.cfg.get("current_count") or 0),
             min_length=1,
             max_length=10,
-            required=True,
         )
-        self.add_item(self.input_field)
+        self.add_item(self.input)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        raw = self.input_field.value.strip()
         try:
-            new_val = int(raw)
-            if new_val < 0 or new_val > 1_000_000_000:
-                raise ValueError()
+            value = int(self.input.value.strip().replace(",", ""))
+            if not 0 <= value <= MAX_COUNT:
+                raise ValueError
         except ValueError:
-            err_view = create_v2_card_view(
-                title="❌ Invalid Count",
-                description="Please enter a non-negative whole number between **0** and **1,000,000,000**.",
-                accent_color=discord.Color.red(),
-            )
-            await interaction.response.send_message(view=err_view, ephemeral=True)
+            await send_result(interaction, f"Enter a whole number from 0 to {MAX_COUNT:,}.", ok=False)
             return
+        await self.panel.set_count(interaction, value)
 
-        db = await self.parent_view.get_db()
-        if db:
-            await db.set_count_manually(self.parent_view.guild.id, new_val)
-        self.parent_view.invalidate_cog_cache()
-        await self.parent_view.update_view(interaction)
 
-    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
-        logger.error(f"Error in CountingSetCountModal: {error}", exc_info=error)
+class CountingSetupPanel(SetupPanel):
+    module = "counting"
+    title = "Counting"
+    about = (
+        "Members count up one number at a time in the counting channel: 1, 2, 3 and so on.",
+        "Dexel reacts to every number: a check when it's right, a cross when it's wrong.",
+        "A wrong number, or one person counting twice in a row, sends the count back to 0.",
+        "Simple math like `5*2` counts too, and the high score is always kept.",
+        "`/counting stats` shows the current count and the high score.",
+    )
+
+    @classmethod
+    async def open(cls, interaction: discord.Interaction, bot: Any) -> "CountingSetupPanel":
+        cfg = await _load(bot, interaction.guild.id)
+        panel = cls(bot, interaction.user.id, interaction.guild, cfg)
+        await interaction.response.send_message(view=panel)
         try:
-            err_view = create_v2_card_view(
-                title="Configuration Error",
-                description="An error occurred while setting the count. Please try again.",
-                accent_color=COLOR_DEFAULT,
-            )
-            if not interaction.response.is_done():
-                await interaction.response.send_message(view=err_view, ephemeral=True)
-            else:
-                await interaction.followup.send(view=err_view, ephemeral=True)
-        except Exception:
+            panel.message = await interaction.original_response()
+        except discord.HTTPException:
             pass
+        return panel
 
+    async def reload(self) -> None:
+        self.cfg = await _load(self.bot, self.guild.id)
 
-class CountingDashboardView(ModernV2LayoutView):
-    """Interactive Components V2 Control Center for the Counting Minigame."""
+    # --- text ---
+    def _missing(self) -> list:
+        cid = self.cfg.get("channel_id")
+        return missing_channel_perms(self.guild, self.guild.get_channel(int(cid)), COUNT_PERMS) if cid else []
 
-    def __init__(
-        self,
-        bot: commands.Bot,
-        author_id: int,
-        guild: discord.Guild,
-        data: Dict[str, Any],
-    ) -> None:
-        super().__init__(timeout=600.0)
-        self.bot = bot
-        self.author_id = author_id
-        self.guild = guild
-        self.data = data
-        self._is_updating = False
-        self.build_components()
+    def status(self) -> str:
+        c = self.cfg
+        channel = c.get("channel_id")
+        next_num = int(c.get("current_count") or 0) + 1
+        if not channel:
+            return "**Counting is not set up.** Use 1-click setup, or pick a channel in Settings."
+        missing = self._missing()
+        if missing:
+            return f"**Dexel can't count in <#{channel}>.** Missing: {', '.join(p.label for p in missing)}."
+        if c.get("enabled"):
+            return f"**Counting is on in <#{channel}>.** The next number is {next_num}."
+        return f"**Counting is off.** Turn it on to keep counting in <#{channel}> from {next_num}."
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.author_id:
-            view = create_v2_card_view(
-                title="🔒 Locked Control Panel",
-                description="This control center was opened by another administrator. Run `/counting setup` to open your own session.",
-                accent_color=discord.Color.red(),
+    # --- pages ---
+    def home_buttons(self) -> List[Any]:
+        return [
+            self.page_button("Settings", "settings", "settings",
+                             discord.ButtonStyle.secondary if not self.ready else discord.ButtonStyle.primary),
+            self.gate_button(),
+            self.page_button("Game", "trophy", "game"),
+            self.more_button(),
+        ]
+
+    def page_settings(self) -> List[Any]:
+        return [
+            self.header(self.status(), page="Settings"),
+            *settings_grid([
+                ("Channel", self.fmt("channel_id"), None),
+            ]),
+            discord.ui.Separator(visible=True),
+            self.channel_select("channel_id", "Counting channel (switching keeps the count)"),
+            self.nav_row(),
+        ]
+
+    def page_game(self) -> List[Any]:
+        c = self.cfg
+        count = int(c.get("current_count") or 0)
+        last = c.get("last_user_id")
+        has_channel = bool(c.get("channel_id"))
+        set_btn = icon_button("Set", "edit", callback=self._open_set_count, disabled=not has_channel)
+        return [
+            self.header(f"**The count is {count}.** The next number is {count + 1}.", page="Game"),
+            *settings_grid([
+                ("Current count", str(count), set_btn),
+                ("High score", str(int(c.get("high_score") or 0)), None),
+                ("Last counter", f"<@{last}>" if last else "Nobody yet", None),
+            ]),
+            discord.ui.Separator(visible=True),
+            self.nav_row(icon_button("Reset to 0", "reset", discord.ButtonStyle.danger, self._reset_count,
+                                     disabled=not has_channel or count == 0)),
+        ]
+
+    # --- results ---
+    def describe_change(self, key: str) -> str:
+        if key == "channel_id":
+            cid = self.cfg.get("channel_id")
+            return f"Counting channel set to <#{cid}>." if cid else "Counting channel cleared."
+        return super().describe_change(key)
+
+    async def after_save(self, interaction: discord.Interaction, values: Dict[str, Any]) -> None:
+        if values.get("channel_id") and self._missing():
+            await send_result(
+                interaction,
+                f"Dexel can't count in <#{values['channel_id']}> yet. Missing: "
+                f"{', '.join(p.label for p in self._missing())}. 1-click setup can fix this.",
+                ok=False,
             )
-            await interaction.response.send_message(view=view, ephemeral=True)
-            return False
-        return True
 
-    async def get_db(self) -> Any:
-        db = getattr(self.bot, "db_manager", None)
-        if not db and getattr(self.bot, "supabase_db", None):
-            from utils.db import DatabaseManager
-            db = DatabaseManager(self.bot.supabase_db)
-        return db
-
-    def invalidate_cog_cache(self) -> None:
-        cog = self.bot.get_cog("counting") or self.bot.get_cog("Counting")
-        if cog and hasattr(cog, "invalidate_config_cache"):
+    # --- game actions ---
+    def _invalidate_game(self) -> None:
+        cog = self.bot.get_cog("counting")
+        if cog is not None and hasattr(cog, "invalidate_config_cache"):
             cog.invalidate_config_cache(self.guild.id)
 
-    def build_components(self) -> None:
-        self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
+    async def _open_set_count(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(SetCountModal(self))
 
-        # Header Section
-        header_text = (
-            "### 🎮 Counting Game Control Center\n"
-            "Configure your server's cooperative mathematical counting channel. "
-            "Members count sequentially using numbers or math expressions (`+`, `-`, `*`, `/`)."
-        )
-        if self.guild.icon:
-            container.add_item(
-                discord.ui.Section(
-                    discord.ui.TextDisplay(header_text),
-                    accessory=discord.ui.Thumbnail(self.guild.icon.url),
-                )
-            )
-        else:
-            container.add_item(discord.ui.TextDisplay(header_text))
-
-        container.add_item(discord.ui.Separator(visible=True))
-
-        # Overview Data
-        channel_id = self.data.get("channel_id")
-        current_count = self.data.get("current_count") or 0
-        high_score = self.data.get("high_score") or 0
-        last_user_id = self.data.get("last_user_id")
-
-        if channel_id:
-            channel_str = f"<#{channel_id}>"
-            status_str = "`🟢 Active`"
-        else:
-            channel_str = "*Not set — counting inactive*"
-            status_str = "`🔴 Inactive (No Channel Set)`"
-
-        last_user_str = f"<@{last_user_id}>" if last_user_id else "*None*"
-        next_num = current_count + 1
-
-        summary = (
-            f"**Current Configuration & Statistics**\n"
-            f"{EMOJI_REPLYCONT} **Status**: {status_str}\n"
-            f"{EMOJI_REPLYCONT} **Designated Channel**: {channel_str}\n"
-            f"{EMOJI_REPLYCONT} **Current Streak**: **{current_count}**\n"
-            f"{EMOJI_REPLYCONT} **Next Expected Number**: **{next_num}**\n"
-            f"{EMOJI_REPLYCONT} **All-Time High Score**: **{high_score}**\n"
-            f"{EMOJI_REPLY} **Last Counter**: {last_user_str}"
-        )
-        container.add_item(discord.ui.TextDisplay(summary))
-        container.add_item(discord.ui.Separator(visible=True))
-
-        # Row 0: Channel Selector
-        row_channel = discord.ui.ActionRow()
-        channel_select = discord.ui.ChannelSelect(
-            placeholder="Select Designated Counting Channel...",
-            channel_types=[discord.ChannelType.text],
-            min_values=0,
-            max_values=1,
-        )
-        channel_select.callback = self._on_channel_selected
-        row_channel.add_item(channel_select)
-        container.add_item(row_channel)
-
-        # Row 1: Streak Actions
-        row_actions = discord.ui.ActionRow()
-
-        btn_set_count = discord.ui.Button(
-            label="Set Count",
-            style=discord.ButtonStyle.primary,
-            emoji="🔢",
-        )
-        btn_set_count.callback = self._on_set_count_clicked
-        row_actions.add_item(btn_set_count)
-
-        btn_reset = discord.ui.Button(
-            label="Reset to 0",
-            style=discord.ButtonStyle.danger,
-            emoji="🔄",
-        )
-        btn_reset.callback = self._on_reset_clicked
-        row_actions.add_item(btn_reset)
-
-        btn_disable = discord.ui.Button(
-            label="Unlink Channel",
-            style=discord.ButtonStyle.secondary,
-            emoji="🚫",
-            disabled=(channel_id is None),
-        )
-        btn_disable.callback = self._on_disable_clicked
-        row_actions.add_item(btn_disable)
-
-        btn_refresh = discord.ui.Button(
-            label="Refresh",
-            style=discord.ButtonStyle.secondary,
-            emoji="🔁",
-        )
-        btn_refresh.callback = self._on_refresh_clicked
-        row_actions.add_item(btn_refresh)
-
-        container.add_item(row_actions)
-
-        container.add_item(discord.ui.Separator(visible=True))
-        container.add_item(
-            discord.ui.TextDisplay("-# Select a channel above to link or switch counting. Streak progress is preserved.")
-        )
-
-        self.add_item(container)
-
-    # --- Callbacks ---
-
-    async def _on_channel_selected(self, interaction: discord.Interaction) -> None:
-        if self._is_updating:
+    async def set_count(self, interaction: discord.Interaction, value: int) -> None:
+        if self._busy:
             await interaction.response.defer()
             return
-        self._is_updating = True
+        self._busy = True
         try:
-            values = interaction.data.get("values", [])
-            new_channel_id = int(values[0]) if values else None
-
-            if new_channel_id:
-                ch = self.guild.get_channel(new_channel_id)
-                if ch:
-                    perms = ch.permissions_for(self.guild.me)
-                    missing = []
-                    if not perms.send_messages:
-                        missing.append("Send Messages")
-                    if not perms.add_reactions:
-                        missing.append("Add Reactions")
-                    if not perms.view_channel:
-                        missing.append("View Channel")
-                    if missing:
-                        warn_view = create_v2_card_view(
-                            title="⚠️ Missing Channel Permissions",
-                            description=f"Dexel is missing permissions in {ch.mention}:\n" + "\n".join(f"- **{m}**" for m in missing),
-                            accent_color=discord.Color.orange(),
-                        )
-                        await interaction.response.send_message(view=warn_view, ephemeral=True)
-                        return
-
-            db = await self.get_db()
-            if db:
-                if new_channel_id:
-                    await db.set_counting_channel(self.guild.id, new_channel_id)
-                else:
-                    await db.disable_counting_channel(self.guild.id)
-            self.invalidate_cog_cache()
-            await self.update_view(interaction)
+            await self.db.set_count_manually(self.guild.id, value)
+            self._invalidate_game()
+            await self.done(interaction, f"The count is now {value}. The next number is {value + 1}.")
         finally:
-            self._is_updating = False
+            self._busy = False
 
-    async def _on_set_count_clicked(self, interaction: discord.Interaction) -> None:
-        current_val = self.data.get("current_count") or 0
-        modal = CountingSetCountModal(self, current_val)
-        await interaction.response.send_modal(modal)
-
-    async def _on_reset_clicked(self, interaction: discord.Interaction) -> None:
-        if self._is_updating:
+    async def _reset_count(self, interaction: discord.Interaction) -> None:
+        if self._busy:
             await interaction.response.defer()
             return
-        self._is_updating = True
-        try:
-            db = await self.get_db()
-            if db:
-                await db.reset_count(self.guild.id)
-            self.invalidate_cog_cache()
-            await self.update_view(interaction)
-        finally:
-            self._is_updating = False
-
-    async def _on_disable_clicked(self, interaction: discord.Interaction) -> None:
-        if self._is_updating:
-            await interaction.response.defer()
-            return
-        self._is_updating = True
-        try:
-            db = await self.get_db()
-            if db:
-                await db.disable_counting_channel(self.guild.id)
-            self.invalidate_cog_cache()
-            await self.update_view(interaction)
-        finally:
-            self._is_updating = False
-
-    async def _on_refresh_clicked(self, interaction: discord.Interaction) -> None:
-        if self._is_updating:
-            await interaction.response.defer()
-            return
-        self._is_updating = True
-        try:
-            await self.update_view(interaction)
-        finally:
-            self._is_updating = False
-
-    async def update_view(self, interaction: discord.Interaction) -> None:
-        db = await self.get_db()
-        if db:
-            self.data = await db.get_counting_config(self.guild.id)
-        self.build_components()
-        if not interaction.response.is_done():
-            await interaction.response.edit_message(view=self)
-        else:
+        confirmed = await confirm_in_place(
+            interaction,
+            f"The count goes back to 0 (it is **{int(self.cfg.get('current_count') or 0)}** now). "
+            "The high score is kept.",
+            confirm_label="Reset to 0",
+        )
+        if not confirmed:
+            self.render()
             await interaction.edit_original_response(view=self)
+            return
+        self._busy = True
+        try:
+            cog = self.bot.get_cog("counting")
+            if cog is None:
+                ok, msg = False, "Counting isn't loaded right now. Try again in a moment."
+            else:
+                ok, msg, _ = await cog.reset_game(self.guild.id)
+            await self.done(interaction, msg, ok)
+        finally:
+            self._busy = False
 
 
 async def setup(bot: commands.Bot) -> None:

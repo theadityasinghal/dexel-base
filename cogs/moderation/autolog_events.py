@@ -6,7 +6,9 @@ import discord
 from discord.ext import commands
 
 from utils.autolog_dispatcher import AutoLogDispatcher, ModActionLogView, deduplicator
-from utils.ui import COLOR_DEFAULT
+from utils.config_cache import ConfigCacheManager
+from utils.crypto import scrub_sensitive_data
+from utils.ui import COLOR_DEFAULT, ModernV2LayoutView
 
 logger = logging.getLogger("dexel.autolog")
 
@@ -17,11 +19,24 @@ class AutoLogEvents(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
 
+    async def _is_active(self, guild_id: Optional[int]) -> bool:
+        if not guild_id:
+            return False
+        if getattr(self.bot, "guild_registry", None):
+            return await self.bot.guild_registry.is_config_active(guild_id, "autolog")
+        return False
+
     # --- 1. BAN & UNBAN EVENTS ---
     @commands.Cog.listener()
     async def on_member_ban(self, guild: discord.Guild, user: Union[discord.User, discord.Member]) -> None:
+        if not await self._is_active(guild.id):
+            return
+
         if deduplicator.is_deduplicated(guild.id, user.id, "BAN"):
             return
+
+        # Mark action immediately to prevent duplicate "Member Left" log from on_member_remove
+        deduplicator.mark_action(guild.id, user.id, "BAN")
 
         moderator_str = "Unknown Moderator"
         mod_id = 0
@@ -32,26 +47,30 @@ class AutoLogEvents(commands.Cog):
             await asyncio.sleep(1.0)  # Brief pause for Discord audit log ingestion
             async for entry in guild.audit_logs(limit=5, action=discord.AuditLogAction.ban):
                 if entry.target and entry.target.id == user.id:
-                    if entry.user:
-                        moderator_str = f"{entry.user.mention} (`{entry.user.id}`)"
-                        mod_id = entry.user.id
-                    if entry.reason:
-                        reason_str = entry.reason
-                    break
+                    delta = (datetime.now(timezone.utc) - entry.created_at).total_seconds()
+                    if delta < 15.0:
+                        if entry.user:
+                            moderator_str = f"{entry.user.mention} (`{entry.user.id}`)"
+                            mod_id = entry.user.id
+                        if entry.reason:
+                            reason_str = entry.reason
+                        break
         except discord.Forbidden:
             logger.debug(f"[AutoLog] Bot lacks 'View Audit Log' permission in guild {guild.id} ({guild.name}).")
         except Exception as e:
             logger.debug(f"[AutoLog] Could not fetch ban audit log in guild {guild.id}: {e}")
 
-        # Record in mod_logs
+        # Record in mod_logs concurrently
         db = getattr(self.bot, "db_manager", None)
         if db:
-            await db.add_mod_log(
-                guild_id=guild.id,
-                target_id=user.id,
-                moderator_id=mod_id,
-                action_type="BAN",
-                reason=reason_str,
+            asyncio.create_task(
+                db.add_mod_log(
+                    guild_id=guild.id,
+                    target_id=user.id,
+                    moderator_id=mod_id,
+                    action_type="BAN",
+                    reason=reason_str,
+                )
             )
 
         embed = discord.Embed(
@@ -69,8 +88,13 @@ class AutoLogEvents(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_unban(self, guild: discord.Guild, user: discord.User) -> None:
+        if not await self._is_active(guild.id):
+            return
+
         if deduplicator.is_deduplicated(guild.id, user.id, "UNBAN"):
             return
+
+        deduplicator.mark_action(guild.id, user.id, "UNBAN")
 
         moderator_str = "Unknown Moderator"
         mod_id = 0
@@ -80,12 +104,14 @@ class AutoLogEvents(commands.Cog):
             await asyncio.sleep(1.0)
             async for entry in guild.audit_logs(limit=5, action=discord.AuditLogAction.unban):
                 if entry.target and entry.target.id == user.id:
-                    if entry.user:
-                        moderator_str = f"{entry.user.mention} (`{entry.user.id}`)"
-                        mod_id = entry.user.id
-                    if entry.reason:
-                        reason_str = entry.reason
-                    break
+                    delta = (datetime.now(timezone.utc) - entry.created_at).total_seconds()
+                    if delta < 15.0:
+                        if entry.user:
+                            moderator_str = f"{entry.user.mention} (`{entry.user.id}`)"
+                            mod_id = entry.user.id
+                        if entry.reason:
+                            reason_str = entry.reason
+                        break
         except discord.Forbidden:
             logger.debug(f"[AutoLog] Bot lacks 'View Audit Log' permission in guild {guild.id} ({guild.name}).")
         except Exception as e:
@@ -93,14 +119,16 @@ class AutoLogEvents(commands.Cog):
 
         db = getattr(self.bot, "db_manager", None)
         if db:
-            await db.add_mod_log(
-                guild_id=guild.id,
-                target_id=user.id,
-                moderator_id=mod_id,
-                action_type="UNBAN",
-                reason=reason_str,
+            asyncio.create_task(
+                db.add_mod_log(
+                    guild_id=guild.id,
+                    target_id=user.id,
+                    moderator_id=mod_id,
+                    action_type="UNBAN",
+                    reason=reason_str,
+                )
             )
-            await db.remove_temp_ban(guild.id, user.id)
+            asyncio.create_task(db.remove_temp_ban(guild.id, user.id))
 
         embed = discord.Embed(
             title="Member Unbanned (Discord Native)",
@@ -117,6 +145,9 @@ class AutoLogEvents(commands.Cog):
     # --- 2. MEMBER JOIN, LEAVE & MANUAL KICK ---
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member) -> None:
+        if not await self._is_active(member.guild.id):
+            return
+
         created_ts = int(member.created_at.timestamp())
         embed = discord.Embed(
             title="Member Joined",
@@ -133,6 +164,9 @@ class AutoLogEvents(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member) -> None:
+        if not await self._is_active(member.guild.id):
+            return
+
         guild = member.guild
         if deduplicator.is_deduplicated(guild.id, member.id, "KICK") or deduplicator.is_deduplicated(guild.id, member.id, "BAN"):
             return
@@ -164,12 +198,14 @@ class AutoLogEvents(commands.Cog):
         if is_kick:
             db = getattr(self.bot, "db_manager", None)
             if db:
-                await db.add_mod_log(
-                    guild_id=guild.id,
-                    target_id=member.id,
-                    moderator_id=mod_id,
-                    action_type="KICK",
-                    reason=reason_str,
+                asyncio.create_task(
+                    db.add_mod_log(
+                        guild_id=guild.id,
+                        target_id=member.id,
+                        moderator_id=mod_id,
+                        action_type="KICK",
+                        reason=reason_str,
+                    )
                 )
 
             embed = discord.Embed(
@@ -206,6 +242,8 @@ class AutoLogEvents(commands.Cog):
     @commands.Cog.listener()
     async def on_member_update(self, before: discord.Member, after: discord.Member) -> None:
         guild = after.guild
+        if not await self._is_active(guild.id):
+            return
 
         # Timeout Applied
         now_utc = datetime.now(timezone.utc)
@@ -214,6 +252,7 @@ class AutoLogEvents(commands.Cog):
 
         if not before_timed_out and after_timed_out:
             if not deduplicator.is_deduplicated(guild.id, after.id, "TIMEOUT"):
+                deduplicator.mark_action(guild.id, after.id, "TIMEOUT")
                 exp_ts = int(after.timed_out_until.timestamp())
                 embed = discord.Embed(
                     title="Member Timed Out (Discord Native)",
@@ -229,6 +268,7 @@ class AutoLogEvents(commands.Cog):
 
         elif before_timed_out and not after_timed_out:
             if not deduplicator.is_deduplicated(guild.id, after.id, "UNTIMEOUT"):
+                deduplicator.mark_action(guild.id, after.id, "UNTIMEOUT")
                 embed = discord.Embed(
                     title="Member Timeout Lifted (Discord Native)",
                     color=COLOR_DEFAULT,
@@ -275,7 +315,7 @@ class AutoLogEvents(commands.Cog):
     # --- 4. MESSAGE SAFETY (DELETES, BULK PURGES, EDITS) ---
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
-        if not payload.guild_id:
+        if not payload.guild_id or not await self._is_active(payload.guild_id):
             return
         guild = self.bot.get_guild(payload.guild_id)
         if not guild:
@@ -297,7 +337,8 @@ class AutoLogEvents(commands.Cog):
             embed.add_field(name="Author", value=f"{message.author.mention} (`{message.author.id}`)", inline=True)
             embed.add_field(name="Channel", value=channel_mention, inline=True)
 
-            content_str = message.content[:1000] if message.content else "_No text content_"
+            raw_content = message.content[:1000] if message.content else ""
+            content_str = scrub_sensitive_data(raw_content) if raw_content else "_No text content_"
             embed.add_field(name="Content", value=content_str, inline=False)
 
             if message.attachments:
@@ -318,7 +359,7 @@ class AutoLogEvents(commands.Cog):
 
     @commands.Cog.listener()
     async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent) -> None:
-        if not payload.guild_id:
+        if not payload.guild_id or not await self._is_active(payload.guild_id):
             return
         guild = self.bot.get_guild(payload.guild_id)
         if not guild:
@@ -344,7 +385,7 @@ class AutoLogEvents(commands.Cog):
 
     @commands.Cog.listener()
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
-        if not payload.guild_id:
+        if not payload.guild_id or not await self._is_active(payload.guild_id):
             return
         guild = self.bot.get_guild(payload.guild_id)
         if not guild:
@@ -371,15 +412,27 @@ class AutoLogEvents(commands.Cog):
             embed.add_field(name="Channel", value=channel.mention if isinstance(channel, (discord.TextChannel, discord.Thread)) else f"<#{payload.channel_id}>", inline=True)
             embed.add_field(name="Jump Link", value=f"[Go to message]({jump_url})", inline=True)
 
-            embed.add_field(name="Before", value=before.content[:500] if before.content else "_Empty_", inline=False)
-            embed.add_field(name="After", value=new_content[:500] if new_content else "_Empty_", inline=False)
+            before_str = scrub_sensitive_data(before.content[:500]) if before.content else "_Empty_"
+            after_str = scrub_sensitive_data(new_content[:500]) if new_content else "_Empty_"
+            embed.add_field(name="Before", value=before_str, inline=False)
+            embed.add_field(name="After", value=after_str, inline=False)
             embed.set_footer(text=f"Message ID: {payload.message_id}")
 
-            await AutoLogDispatcher.dispatch(self.bot, guild, "messages", "message_edits", embed)
+            btn_view = ModernV2LayoutView(timeout=None)
+            btn_row = discord.ui.ActionRow()
+            btn_row.add_item(discord.ui.Button(label="Go to message", url=jump_url, style=discord.ButtonStyle.link))
+            btn_view.add_item(btn_row)
+
+            await AutoLogDispatcher.dispatch(self.bot, guild, "messages", "message_edits", embed, view=btn_view)
 
     # --- 5. SERVER, CHANNEL & ROLE UPDATES ---
     @commands.Cog.listener()
     async def on_guild_channel_create(self, channel: discord.abc.GuildChannel) -> None:
+        if not channel.guild or not await self._is_active(channel.guild.id):
+            return
+        if deduplicator.is_deduplicated(channel.guild.id, channel.id, "NUKE_CREATE"):
+            return
+
         embed = discord.Embed(
             title="Channel Created",
             color=COLOR_DEFAULT,
@@ -393,6 +446,20 @@ class AutoLogEvents(commands.Cog):
 
     @commands.Cog.listener()
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
+        if not channel.guild or not await self._is_active(channel.guild.id):
+            return
+        if deduplicator.is_deduplicated(channel.guild.id, channel.id, "NUKE"):
+            return
+
+        db = getattr(self.bot, "db_manager", None)
+        if db:
+            config = await AutoLogDispatcher._get_cached_config(db, channel.guild.id)
+            if config.get("channel_id") == channel.id:
+                AutoLogDispatcher.invalidate_config_cache(channel.guild.id)
+                ConfigCacheManager.invalidate_guild(self.bot, channel.guild.id, "autolog")
+                await db.update_module_config("autolog", channel.guild.id, channel_id=None)
+                return
+
         embed = discord.Embed(
             title="Channel Deleted",
             color=COLOR_DEFAULT,
@@ -406,6 +473,8 @@ class AutoLogEvents(commands.Cog):
 
     @commands.Cog.listener()
     async def on_guild_role_create(self, role: discord.Role) -> None:
+        if not role.guild or not await self._is_active(role.guild.id):
+            return
         embed = discord.Embed(
             title="Role Created",
             color=COLOR_DEFAULT,
@@ -418,6 +487,8 @@ class AutoLogEvents(commands.Cog):
 
     @commands.Cog.listener()
     async def on_guild_role_delete(self, role: discord.Role) -> None:
+        if not role.guild or not await self._is_active(role.guild.id):
+            return
         embed = discord.Embed(
             title="Role Deleted",
             color=COLOR_DEFAULT,
@@ -426,6 +497,143 @@ class AutoLogEvents(commands.Cog):
         embed.add_field(name="Color", value=str(role.color), inline=True)
 
         await AutoLogDispatcher.dispatch(self.bot, role.guild, "server", "role_updates", embed)
+
+    @commands.Cog.listener()
+    async def on_guild_channel_update(self, before: discord.abc.GuildChannel, after: discord.abc.GuildChannel) -> None:
+        if not after.guild or not await self._is_active(after.guild.id):
+            return
+        # 1. Slowmode Changes
+        b_slow = getattr(before, "slowmode_delay", 0)
+        a_slow = getattr(after, "slowmode_delay", 0)
+        if b_slow != a_slow:
+            if not deduplicator.is_deduplicated(after.guild.id, after.id, "SLOWMODE"):
+                deduplicator.mark_action(after.guild.id, after.id, "SLOWMODE")
+                embed = discord.Embed(
+                    title="Channel Slowmode Updated",
+                    color=COLOR_DEFAULT,
+                )
+                embed.add_field(name="Channel", value=f"{after.mention} (`{after.id}`)", inline=True)
+                embed.add_field(name="Old Delay", value=f"`{b_slow}s`" if b_slow > 0 else "`Disabled (0s)`", inline=True)
+                embed.add_field(name="New Delay", value=f"`{a_slow}s`" if a_slow > 0 else "`Disabled (0s)`", inline=True)
+                await AutoLogDispatcher.dispatch(self.bot, after.guild, "moderation", "slowmode", embed)
+
+        # 2. General Channel Setting Updates
+        changes = []
+        if before.name != after.name:
+            changes.append(f"• **Name:** `#{before.name}` → `#{after.name}`")
+        if getattr(before, "topic", None) != getattr(after, "topic", None):
+            changes.append("• **Topic:** Modified")
+        if getattr(before, "nsfw", False) != getattr(after, "nsfw", False):
+            changes.append(f"• **NSFW:** `{'Yes' if getattr(before, 'nsfw', False) else 'No'}` → `{'Yes' if getattr(after, 'nsfw', False) else 'No'}`")
+        if getattr(before, "category", None) != getattr(after, "category", None):
+            b_cat = before.category.name if before.category else "None"
+            a_cat = after.category.name if after.category else "None"
+            changes.append(f"• **Category:** `{b_cat}` → `{a_cat}`")
+
+        if changes:
+            embed = discord.Embed(
+                title="Channel Settings Updated",
+                color=COLOR_DEFAULT,
+            )
+            embed.add_field(name="Channel", value=f"{after.mention} (`{after.id}`)", inline=True)
+            embed.add_field(name="Changes", value="\n".join(changes), inline=False)
+            await AutoLogDispatcher.dispatch(self.bot, after.guild, "server", "channel_updates", embed)
+
+    @commands.Cog.listener()
+    async def on_guild_role_update(self, before: discord.Role, after: discord.Role) -> None:
+        if not after.guild or not await self._is_active(after.guild.id):
+            return
+        changes = []
+        if before.name != after.name:
+            changes.append(f"• **Name:** `@{before.name}` → `@{after.name}`")
+        if before.color != after.color:
+            changes.append(f"• **Color:** `{before.color}` → `{after.color}`")
+        if before.hoist != after.hoist:
+            changes.append(f"• **Hoisted:** `{'Yes' if after.hoist else 'No'}`")
+        if before.mentionable != after.mentionable:
+            changes.append(f"• **Mentionable:** `{'Yes' if after.mentionable else 'No'}`")
+        if before.permissions != after.permissions:
+            added_perms = [p[0].replace("_", " ").title() for p in after.permissions if p[1] and not getattr(before.permissions, p[0])]
+            removed_perms = [p[0].replace("_", " ").title() for p in before.permissions if p[1] and not getattr(after.permissions, p[0])]
+            if added_perms:
+                changes.append(f"• **Granted:** `+{', '.join(added_perms[:4])}`" + (f" (+{len(added_perms)-4} more)" if len(added_perms) > 4 else ""))
+            if removed_perms:
+                changes.append(f"• **Revoked:** `-{', '.join(removed_perms[:4])}`" + (f" (+{len(removed_perms)-4} more)" if len(removed_perms) > 4 else ""))
+
+        if changes:
+            embed = discord.Embed(
+                title="Role Updated",
+                color=COLOR_DEFAULT,
+            )
+            embed.add_field(name="Role", value=f"{after.mention} (`{after.id}`)", inline=True)
+            embed.add_field(name="Changes", value="\n".join(changes), inline=False)
+            await AutoLogDispatcher.dispatch(self.bot, after.guild, "server", "role_updates", embed)
+
+    @commands.Cog.listener()
+    async def on_guild_update(self, before: discord.Guild, after: discord.Guild) -> None:
+        if not after or not await self._is_active(after.id):
+            return
+        changes = []
+        if before.name != after.name:
+            changes.append(f"• **Server Name:** `{before.name}` → `{after.name}`")
+        if before.icon != after.icon:
+            changes.append("• **Server Icon:** Updated")
+        if before.banner != after.banner:
+            changes.append("• **Server Banner:** Updated")
+        if before.description != after.description:
+            changes.append("• **Description:** Updated")
+        if getattr(before, "vanity_url_code", None) != getattr(after, "vanity_url_code", None):
+            changes.append(f"• **Vanity URL:** `discord.gg/{getattr(before, 'vanity_url_code', 'None')}` → `discord.gg/{getattr(after, 'vanity_url_code', 'None')}`")
+        if before.verification_level != after.verification_level:
+            changes.append(f"• **Verification:** `{before.verification_level.name}` → `{after.verification_level.name}`")
+        if before.afk_channel != after.afk_channel:
+            b_afk = before.afk_channel.name if before.afk_channel else "None"
+            a_afk = after.afk_channel.name if after.afk_channel else "None"
+            changes.append(f"• **AFK Channel:** `#{b_afk}` → `#{a_afk}`")
+
+        if changes:
+            embed = discord.Embed(
+                title="Server Settings Updated",
+                color=COLOR_DEFAULT,
+            )
+            if after.icon:
+                embed.set_thumbnail(url=after.icon.url)
+            embed.add_field(name="Changes", value="\n".join(changes), inline=False)
+            await AutoLogDispatcher.dispatch(self.bot, after, "server", "server_updates", embed)
+
+    @commands.Cog.listener()
+    async def on_invite_create(self, invite: discord.Invite) -> None:
+        guild = invite.guild
+        if not isinstance(guild, discord.Guild) or not await self._is_active(guild.id):
+            return
+        embed = discord.Embed(
+            title="Invite Created",
+            color=COLOR_DEFAULT,
+        )
+        inviter_str = f"{invite.inviter.mention} (`{invite.inviter.id}`)" if invite.inviter else "Unknown Creator"
+        embed.add_field(name="Code", value=f"`{invite.code}`", inline=True)
+        embed.add_field(name="Created By", value=inviter_str, inline=True)
+        if invite.channel:
+            embed.add_field(name="Target Channel", value=invite.channel.mention if isinstance(invite.channel, (discord.TextChannel, discord.Thread, discord.VoiceChannel)) else str(invite.channel), inline=True)
+        max_uses_str = str(invite.max_uses) if invite.max_uses and invite.max_uses > 0 else "Unlimited"
+        embed.add_field(name="Max Uses", value=max_uses_str, inline=True)
+        max_age_str = f"{invite.max_age}s" if invite.max_age and invite.max_age > 0 else "Never expires"
+        embed.add_field(name="Duration", value=max_age_str, inline=True)
+        await AutoLogDispatcher.dispatch(self.bot, guild, "server", "invite_events", embed)
+
+    @commands.Cog.listener()
+    async def on_invite_delete(self, invite: discord.Invite) -> None:
+        guild = invite.guild
+        if not isinstance(guild, discord.Guild) or not await self._is_active(guild.id):
+            return
+        embed = discord.Embed(
+            title="Invite Deleted",
+            color=COLOR_DEFAULT,
+        )
+        embed.add_field(name="Code", value=f"`{invite.code}`", inline=True)
+        if invite.channel:
+            embed.add_field(name="Target Channel", value=invite.channel.mention if isinstance(invite.channel, (discord.TextChannel, discord.Thread, discord.VoiceChannel)) else str(invite.channel), inline=True)
+        await AutoLogDispatcher.dispatch(self.bot, guild, "server", "invite_events", embed)
 
     # --- 6. VOICE ACTIVITY ---
     @commands.Cog.listener()
@@ -436,6 +644,8 @@ class AutoLogEvents(commands.Cog):
         after: discord.VoiceState,
     ) -> None:
         guild = member.guild
+        if not guild or not await self._is_active(guild.id):
+            return
 
         # Joined Voice
         if before.channel is None and after.channel is not None:
@@ -475,7 +685,7 @@ class AutoLogEvents(commands.Cog):
     @commands.Cog.listener()
     async def on_automod_action_execution(self, execution: Any) -> None:
         guild = execution.guild
-        if not guild:
+        if not guild or not await self._is_active(guild.id):
             return
 
         embed = discord.Embed(
@@ -494,7 +704,16 @@ class AutoLogEvents(commands.Cog):
         if execution.content:
             embed.add_field(name="Triggered Content", value=execution.content[:500], inline=False)
 
-        await AutoLogDispatcher.dispatch(self.bot, guild, "automod", "automod", embed)
+        btn_view = None
+        if getattr(execution, "message_id", None) and getattr(execution, "channel_id", None):
+            jump_url = f"https://discord.com/channels/{guild.id}/{execution.channel_id}/{execution.message_id}"
+            embed.add_field(name="Jump Link", value=f"[Go to message]({jump_url})", inline=True)
+            btn_view = ModernV2LayoutView(timeout=None)
+            btn_row = discord.ui.ActionRow()
+            btn_row.add_item(discord.ui.Button(label="Go to message", url=jump_url, style=discord.ButtonStyle.link))
+            btn_view.add_item(btn_row)
+
+        await AutoLogDispatcher.dispatch(self.bot, guild, "automod", "automod", embed, view=btn_view)
 
 
 async def setup(bot: commands.Bot) -> None:

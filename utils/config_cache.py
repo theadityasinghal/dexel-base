@@ -7,7 +7,7 @@ logger = logging.getLogger("dexel.cache")
 
 class ConfigCacheManager:
     """
-    Centralized cache manager for Dexel bot and REST API.
+    Centralized cache manager for Dexel's config caches.
     Ensures that configuration updates via Discord slash commands immediately
     invalidate API caches, and vice versa.
     """
@@ -47,20 +47,26 @@ class ConfigCacheManager:
     def invalidate_guild(
         cls,
         bot: Optional[Any],
-        guild_id: int,
+        guild_id: Optional[int],
         module: Optional[str] = None,
     ) -> None:
         """
         Invalidates the API cache and notifies corresponding bot cogs.
-        Safe against recursive calls.
+        Safe against recursive calls. guild_id=None clears the API cache and gate caches globally.
         """
+        if guild_id is None:
+            cls.clear_api_cache()
+            if bot is not None and getattr(bot, "guild_registry", None):
+                bot.guild_registry.invalidate(None)
+            return
+
         key = (guild_id, module)
         if key in cls._active_invalidations:
             return
 
         cls._active_invalidations.add(key)
         try:
-            # 1. Invalidate API Guild Config Cache
+            # 1. Invalidate the guild config cache
             cls._guild_config_cache.pop(guild_id, None)
 
             # 2. Invalidate Bot Cogs if bot instance is accessible
@@ -69,7 +75,7 @@ class ConfigCacheManager:
 
                 # Starboard
                 if mod_lower in (None, "starboard"):
-                    sb_cog = bot.get_cog("Starboard")
+                    sb_cog = bot.get_cog("starboard") or bot.get_cog("Starboard")
                     if sb_cog and hasattr(sb_cog, "invalidate_config_cache"):
                         sb_cog.invalidate_config_cache(guild_id)
 
@@ -115,12 +121,42 @@ class ConfigCacheManager:
                     if cnt_cog and hasattr(cnt_cog, "invalidate_config_cache"):
                         cnt_cog.invalidate_config_cache(guild_id)
 
+                # Invites
+                if mod_lower in (None, "invites", "invite"):
+                    inv_cog = bot.get_cog("invites") or bot.get_cog("Invites")
+                    if inv_cog and hasattr(inv_cog, "invalidate_config_cache"):
+                        inv_cog.invalidate_config_cache(guild_id)
+                    tracker = getattr(bot, "invite_tracker", None) or (getattr(inv_cog, "tracker", None) if inv_cog else None)
+                    if tracker and hasattr(tracker, "invalidate_config_cache"):
+                        tracker.invalidate_config_cache(guild_id)
+
+
 
             # 3. AutoLog dispatcher (uses class-level cache)
             if module is None or module.lower() == "autolog":
                 try:
                     from utils.autolog_dispatcher import AutoLogDispatcher
                     AutoLogDispatcher.invalidate_config_cache(guild_id)
+                except Exception:
+                    pass
+
+            # 4. CommandGate in-memory rules cache
+            if module is None or module.lower() in ("modules", "commands", "rules"):
+                try:
+                    from utils.command_gate import CommandGate
+                    CommandGate.invalidate(guild_id)
+                except Exception:
+                    pass
+
+            # 5. GuildRegistry in-memory state cache (also drops CommandGate state)
+            if bot is not None and getattr(bot, "guild_registry", None):
+                bot.guild_registry.invalidate(guild_id)
+
+            # 6. Censor in-memory cache
+            if module is None or module.lower() in ("censor", "server"):
+                try:
+                    from utils.censor import invalidate_censor_cache
+                    invalidate_censor_cache(guild_id)
                 except Exception:
                     pass
 

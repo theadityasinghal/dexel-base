@@ -1,0 +1,449 @@
+{
+  "$comment": "Ground truth for who may run what in Dexel Base. Every slash command and component action reads from here via utils/permissions.py (AI agent tools declare their Discord permission on registry.register). Rule shapes: a level name string, or {level, any_of, allow_record_owner, same_as, note}. A rule passes if the level passes OR the member has any perm in any_of OR (allow_record_owner and the member owns the record). Missing entries inherit the module default, then the global default.",
+  "version": 1,
+  "default": "everyone",
+  "bypass": [
+    "administrator",
+    "guild_owner",
+    "bot_owner"
+  ],
+  "labels": {
+    "administrator": "Administrator",
+    "manage_guild": "Manage Server",
+    "manage_events": "Manage Events",
+    "manage_channels": "Manage Channels",
+    "manage_messages": "Manage Messages",
+    "manage_roles": "Manage Roles",
+    "manage_nicknames": "Manage Nicknames",
+    "moderate_members": "Timeout Members",
+    "ban_members": "Ban Members",
+    "kick_members": "Kick Members",
+    "mention_everyone": "Mention Everyone"
+  },
+  "levels": {
+    "everyone": {
+      "public": true,
+      "note": "Any member."
+    },
+    "self": {
+      "public": true,
+      "note": "Any member, acting only on their own data. The caller enforces the 'own data' part."
+    },
+    "moderator": {
+      "any_of": [
+        "moderate_members"
+      ],
+      "note": "Timeout Members."
+    },
+    "manager": {
+      "any_of": [
+        "manage_guild"
+      ],
+      "note": "Manage Server."
+    },
+    "admin": {
+      "any_of": [
+        "administrator"
+      ],
+      "note": "Administrator or server owner."
+    },
+    "bot_owner": {
+      "bot_owner_only": true,
+      "note": "Dexel's owner only. No bypass applies."
+    }
+  },
+  "modules": {
+    "giveaways": {
+      "default": "everyone",
+      "commands": {
+        "giveaway setup": {
+          "any_of": [
+            "manage_guild",
+            "manage_events"
+          ],
+          "note": "Open the giveaway settings panel."
+        },
+        "giveaway create": {
+          "any_of": [
+            "manage_guild",
+            "manage_events"
+          ],
+          "note": "Start a giveaway."
+        },
+        "giveaway edit": {
+          "any_of": [
+            "manage_guild",
+            "manage_events"
+          ],
+          "allow_record_owner": true,
+          "owner_label": "the giveaway host",
+          "note": "Host, or Manage Server / Manage Events."
+        },
+        "giveaway pause": {
+          "same_as": "commands.giveaway edit"
+        },
+        "giveaway resume": {
+          "same_as": "commands.giveaway edit"
+        },
+        "giveaway info": {
+          "same_as": "commands.giveaway edit"
+        },
+        "giveaway end": {
+          "same_as": "commands.giveaway edit"
+        },
+        "giveaway cancel": {
+          "same_as": "commands.giveaway edit"
+        },
+        "giveaway reroll": {
+          "same_as": "commands.giveaway edit"
+        },
+        "giveaway list": "everyone"
+      },
+      "components": {
+        "enter": "everyone",
+        "odds": "everyone",
+        "participants": "everyone",
+        "leave": {
+          "level": "self",
+          "note": "Only your own entry."
+        },
+        "split_steal_decision": {
+          "level": "self",
+          "note": "Only a current finalist, for themselves."
+        },
+        "setup_wizard": {
+          "same_as": "commands.giveaway create",
+          "note": "Also limited to the member who opened it."
+        },
+        "info_actions": {
+          "same_as": "commands.giveaway edit"
+        },
+        "config_panel": {
+          "same_as": "commands.giveaway setup"
+        }
+      },
+      "mentions": {
+        "note": "Host-written text (prize, rules, claim info) and the launch ping only ping what the host could ping themselves: @everyone/@here and non-mentionable roles need Mention Everyone."
+      }
+    },
+    "moderation": {
+      "default": "moderator",
+      "commands": {
+        "ban": {
+          "any_of": [
+            "ban_members"
+          ],
+          "note": "Target must be below you in the role list."
+        },
+        "unban": {
+          "any_of": [
+            "ban_members"
+          ]
+        },
+        "kick": {
+          "any_of": [
+            "kick_members"
+          ],
+          "note": "Target must be below you in the role list."
+        },
+        "timeout": {
+          "any_of": [
+            "moderate_members"
+          ],
+          "note": "Target must be below you in the role list."
+        },
+        "untimeout": {
+          "any_of": [
+            "moderate_members"
+          ]
+        },
+        "warn": {
+          "any_of": [
+            "moderate_members"
+          ]
+        },
+        "modlogs": {
+          "any_of": [
+            "moderate_members"
+          ]
+        },
+        "slowmode": {
+          "any_of": [
+            "manage_channels"
+          ]
+        },
+        "nuke": {
+          "any_of": [
+            "manage_channels"
+          ]
+        }
+      },
+      "components": {
+        "nuke_confirm": {
+          "same_as": "commands.nuke"
+        },
+        "log_unban": {
+          "same_as": "commands.unban",
+          "note": "Unban button on AutoLog cards."
+        },
+        "log_untimeout": {
+          "same_as": "commands.untimeout",
+          "note": "Remove Timeout button on AutoLog cards."
+        },
+        "log_history": {
+          "same_as": "commands.modlogs",
+          "note": "Mod History button on AutoLog cards."
+        }
+      }
+    },
+    "autolog": {
+      "default": "manager",
+      "commands": {
+        "autolog": "manager"
+      }
+    },
+    "dehoist": {
+      "default": "manager",
+      "commands": {
+        "dehoist": {
+          "any_of": [
+            "manage_nicknames"
+          ]
+        }
+      }
+    },
+    "activity": {
+      "default": "everyone",
+      "commands": {
+        "activity setup": "manager",
+        "activity leaderboard": "everyone",
+        "activity roles": "everyone",
+        "activity graph": "everyone"
+      }
+    },
+    "starboard": {
+      "default": "everyone",
+      "commands": {
+        "starboard setup": "manager",
+        "starboard leaderboard": "everyone"
+      }
+    },
+    "counting": {
+      "default": "everyone",
+      "commands": {
+        "counting setup": "manager",
+        "counting reset": "manager",
+        "counting disable": "manager",
+        "counting stats": "everyone"
+      }
+    },
+    "tickets": {
+      "default": "everyone",
+      "commands": {
+        "ticket setup": "manager",
+        "ticket close": {
+          "any_of": [
+            "manage_channels"
+          ],
+          "allow_record_owner": true,
+          "owner_label": "the ticket creator or ticket staff",
+          "note": "Ticket creator, staff role, or Manage Channels."
+        }
+      },
+      "components": {
+        "open": "everyone",
+        "close": {
+          "same_as": "commands.ticket close"
+        },
+        "call_staff": {
+          "level": "self",
+          "note": "Ticket creator only."
+        },
+        "delete_closed": {
+          "any_of": [
+            "manage_channels"
+          ],
+          "note": "Staff role or Manage Channels."
+        },
+        "claim": {
+          "any_of": [
+            "manage_channels"
+          ],
+          "note": "Staff role or Manage Channels."
+        },
+        "release": {
+          "any_of": [
+            "manage_channels"
+          ],
+          "note": "The staff member who claimed it, or Manage Channels."
+        }
+      }
+    },
+    "greetings": {
+      "default": "manager",
+      "commands": {
+        "greetings": "manager"
+      }
+    },
+    "invites": {
+      "default": "everyone",
+      "commands": {
+        "invites setup": "manager",
+        "invites view": "everyone",
+        "invites leaderboard": "everyone"
+      }
+    },
+    "feeds": {
+      "default": "manager",
+      "commands": {
+        "feeds": "manager"
+      }
+    },
+    "ai": {
+      "default": "everyone",
+      "commands": {
+        "ai usage": "everyone",
+        "ai chat": "everyone",
+        "imagine": "everyone",
+        "paper": "everyone",
+        "summarise": {
+          "level": "everyone",
+          "note": "You must be able to read the target channel's history."
+        },
+        "summarize": {
+          "same_as": "commands.summarise"
+        },
+        "Summarize with AI": {
+          "same_as": "commands.summarise"
+        },
+        "transcribe": "everyone",
+        "Transcribe Audio": "everyone",
+        "ai config": {
+          "level": "everyone",
+          "note": "Open the AI control center. Server settings inside it need Manage Server; personal keys are your own."
+        }
+      },
+      "components": {}
+    },
+    "music": {
+      "default": "everyone",
+      "commands": {
+        "play": {
+          "level": "everyone",
+          "note": "You must be in a voice channel."
+        },
+        "queue": "everyone",
+        "skip": {
+          "level": "everyone",
+          "note": "You must be in the bot's voice channel. Others vote to skip."
+        },
+        "music booth": "everyone",
+        "music leaderboard": "everyone",
+        "music liked": "self",
+        "music history": "everyone",
+        "playlist view": {
+          "level": "self",
+          "note": "Your own playlists, and ones you saved."
+        },
+        "playlist play": {
+          "level": "self",
+          "note": "Your own or saved playlists. You must be in a voice channel."
+        },
+        "playlist create": "self",
+        "playlist import": "self",
+        "playlist open": "everyone",
+        "playlist rename": "self",
+        "playlist delete": "self"
+      },
+      "components": {
+        "booth_controls": {
+          "level": "everyone",
+          "note": "You must be in the bot's voice channel."
+        },
+        "skip": {
+          "level": "manager",
+          "allow_record_owner": true,
+          "note": "Requester, Manage Server, or the only listener skips at once. Others vote.",
+          "owner_label": "the track's requester"
+        },
+        "audio_effects": {
+          "level": "everyone",
+          "note": "You must be in the bot's voice channel."
+        },
+        "autoplay": {
+          "level": "everyone",
+          "note": "You must be in the bot's voice channel."
+        },
+        "lyrics": {
+          "level": "everyone",
+          "note": "You must be in the bot's voice channel."
+        },
+        "love": "everyone",
+        "info": "everyone",
+        "queue_edit": {
+          "level": "manager",
+          "allow_record_owner": true,
+          "note": "Requester, Manage Server, or 2 or fewer listeners.",
+          "owner_label": "the member who queued the tracks"
+        },
+        "add_to_playlist": "everyone",
+        "playlist_manage": {
+          "level": "self",
+          "note": "Only the playlist's owner can share, rename or delete it and remove songs."
+        }
+      }
+    },
+    "utility": {
+      "default": "everyone",
+      "commands": {
+        "leetcode": "everyone",
+        "remind create": "self",
+        "remind list": "self",
+        "remind cancel": "self",
+        "Translate Message": "everyone"
+      }
+    },
+    "user": {
+      "default": "self",
+      "commands": {
+        "profile": "everyone",
+        "afk set": "self",
+        "afk clear": "self",
+        "afk status": "everyone",
+        "afk list": "everyone",
+        "afk setup": {
+          "level": "self",
+          "note": "Server section needs Manage Server."
+        },
+        "settings": "self"
+      },
+      "components": {
+        "afk_server": {
+          "level": "manager",
+          "note": "Server section of /afk setup."
+        }
+      }
+    },
+    "core": {
+      "default": "everyone",
+      "commands": {
+        "dashboard": "manager",
+        "embed": "bot_owner",
+        "help": "everyone",
+        "about": "everyone",
+        "invite": "everyone",
+        "ping": "everyone",
+        "server": "everyone"
+      },
+      "components": {
+        "dashboard_panel": {
+          "same_as": "commands.dashboard"
+        },
+        "ai_channel_setup": {
+          "level": "manager",
+          "note": "Pick the AI chat channel from the welcome post."
+        }
+      }
+    }
+  }
+}

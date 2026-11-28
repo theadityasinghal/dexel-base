@@ -16,7 +16,7 @@ class RemindersMixin:
     async def get_user_timezone(self, user_id: int) -> str:
         """Fetch user's configured IANA timezone name, defaulting to 'UTC'."""
         row = await self.pool.fetchrow(
-            "SELECT timezone FROM user_timezones WHERE user_id = $1",
+            "SELECT timezone FROM user_settings WHERE user_id = $1",
             user_id,
         )
         return row["timezone"] if row and row["timezone"] else "UTC"
@@ -25,7 +25,7 @@ class RemindersMixin:
         """Set or update user's configured IANA timezone name."""
         await self.pool.execute(
             """
-            INSERT INTO user_timezones (user_id, timezone, updated_at)
+            INSERT INTO user_settings (user_id, timezone, updated_at)
             VALUES ($1, $2, NOW())
             ON CONFLICT (user_id)
             DO UPDATE SET timezone = EXCLUDED.timezone, updated_at = NOW()
@@ -169,148 +169,4 @@ class RemindersMixin:
             )
             return res == "UPDATE 1"
 
-    # --- Topbot Voting & 12-Hour Reminders ---
-    async def is_vote_recorded(self, user_id: int, voted_at: datetime) -> bool:
-        """Checks if a vote for a user at a given timestamp was already recorded."""
-        row = await self.pool.fetchrow(
-            "SELECT 1 FROM topbot_votes WHERE user_id = $1 AND voted_at = $2",
-            user_id,
-            voted_at,
-        )
-        return row is not None
-
-    async def record_topbot_vote(
-        self,
-        user_id: int,
-        coins: int,
-        is_weekend: bool,
-        streak: int = 0,
-        raw_payload: Optional[Dict[str, Any]] = None,
-        voted_at: Optional[datetime] = None,
-    ) -> Optional[Tuple[int, datetime, datetime]]:
-        """
-        Atomically awards coins to user, logs the vote, and schedules a one-shot 12-hour reminder.
-        Returns (new_wallet_balance, voted_at_dt, remind_at_dt) or None if already recorded.
-        """
-        import json
-        vote_dt = voted_at or datetime.now(timezone.utc)
-        remind_dt = vote_dt + timedelta(hours=12)
-        payload_json = json.dumps(raw_payload) if raw_payload else "{}"
-
-        async with self.pool.acquire() as conn:
-            async with conn.transaction():
-                # 1. Log vote atomically with unique conflict guard
-                vote_insert = await conn.fetchrow(
-                    """
-                    INSERT INTO topbot_votes (user_id, voted_at, coins_awarded, is_weekend, streak, raw_payload, created_at)
-                    VALUES ($1, $2, $3, $4, $5, $6::jsonb, NOW())
-                    ON CONFLICT (user_id, voted_at) DO NOTHING
-                    RETURNING id;
-                    """,
-                    user_id,
-                    vote_dt,
-                    coins,
-                    is_weekend,
-                    streak,
-                    payload_json,
-                )
-                if not vote_insert:
-                    # Already recorded in database
-                    return None
-
-                # 2. Add coins to wallet
-                row = await conn.fetchrow(
-                    """
-                    INSERT INTO user_economy (user_id, wallet, updated_at)
-                    VALUES ($1, $2, NOW())
-                    ON CONFLICT (user_id) DO UPDATE SET wallet = user_economy.wallet + $2, updated_at = NOW()
-                    RETURNING wallet;
-                    """,
-                    user_id,
-                    coins,
-                )
-                new_bal = int(row["wallet"]) if row else coins
-
-                # 3. Schedule / Reset one-shot 12-hour reminder
-                await conn.execute(
-                    """
-                    INSERT INTO vote_reminders (user_id, voted_at, remind_at, status, updated_at)
-                    VALUES ($1, $2, $3, 'pending', NOW())
-                    ON CONFLICT (user_id) DO UPDATE
-                    SET voted_at = EXCLUDED.voted_at,
-                        remind_at = EXCLUDED.remind_at,
-                        status = 'pending',
-                        updated_at = NOW();
-                    """,
-                    user_id,
-                    vote_dt,
-                    remind_dt,
-                )
-
-                return new_bal, vote_dt, remind_dt
-
-    async def get_user_vote_status(self, user_id: int) -> Dict[str, Any]:
-        """
-        Retrieves user's vote history status, cooldown expiry, total votes, and reminder setting.
-        """
-        # Fetch latest vote and total vote count
-        vote_stats = await self.pool.fetchrow(
-            """
-            SELECT COUNT(*) as total_votes,
-                   MAX(voted_at) as last_voted_at
-            FROM topbot_votes
-            WHERE user_id = $1;
-            """,
-            user_id,
-        )
-
-        reminder_setting = await self.get_user_vote_reminder_setting(user_id)
-
-        last_voted_at = vote_stats["last_voted_at"] if vote_stats else None
-        total_votes = int(vote_stats["total_votes"]) if vote_stats and vote_stats["total_votes"] else 0
-
-        can_vote = True
-        expires_at = None
-        if last_voted_at:
-            if isinstance(last_voted_at, datetime):
-                # Normalize timezone
-                last_dt = last_voted_at if last_voted_at.tzinfo else last_voted_at.replace(tzinfo=timezone.utc)
-                now_utc = datetime.now(timezone.utc)
-                diff = (now_utc - last_dt).total_seconds()
-                if diff < 12 * 3600:
-                    can_vote = False
-                    expires_at = last_dt + timedelta(hours=12)
-
-        return {
-            "can_vote": can_vote,
-            "last_voted_at": last_voted_at,
-            "expires_at": expires_at,
-            "total_votes": total_votes,
-            "reminders_enabled": reminder_setting,
-        }
-
-    async def get_due_vote_reminders(self) -> List[asyncpg.Record]:
-        """
-        Fetches all pending vote reminders where remind_at <= NOW().
-        """
-        return await self.pool.fetch(
-            """
-            SELECT r.user_id, r.voted_at, r.remind_at,
-                   COALESCE(s.vote_reminders, TRUE) as reminders_enabled
-            FROM vote_reminders r
-            LEFT JOIN user_settings s ON r.user_id = s.user_id
-            WHERE r.status = 'pending' AND r.remind_at <= NOW();
-            """
-        )
-
-    async def mark_vote_reminder_completed(self, user_id: int) -> None:
-        """Marks a vote reminder as completed."""
-        await self.pool.execute(
-            """
-            UPDATE vote_reminders
-            SET status = 'completed', updated_at = NOW()
-            WHERE user_id = $1;
-            """,
-            user_id,
-        )
 

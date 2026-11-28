@@ -8,8 +8,9 @@ from typing import Any, Dict, Optional, Tuple
 import discord
 from discord import app_commands
 from discord.ext import commands
-import hyperparams
+from utils.command_gate import CommandGate
 from utils.decorators import require_bot_in_guild
+from utils.permissions import check as perm_check
 from utils.rate_limiter import command_cooldown
 from utils.ui import COLOR_DEFAULT, create_v2_card_view, EMOJI_REPLY, EMOJI_REPLYCONT
 
@@ -32,7 +33,7 @@ def safe_eval(expr: str) -> Any:
     Evaluate a restricted arithmetic expression safely.
     Raises ValueError, SyntaxError, RecursionError, etc. if invalid or disallowed.
     """
-    if not expr or len(expr) > hyperparams.COUNTING_MAX_EXPR_LEN:
+    if not expr or len(expr) > 200:
         raise ValueError("invalid expression length")
     node = ast.parse(expr, mode="eval").body
     res = _eval_node(node)
@@ -60,6 +61,13 @@ def _eval_node(node: ast.AST, depth: int = 0) -> Any:
     raise ValueError("disallowed expression")
 
 
+async def load_counting(db: Any, guild_id: int) -> Dict[str, Any]:
+    """Counting config (spec fields + `enabled`) merged with the game state, for the listener and the API."""
+    cfg = await db.get_module_config("counting", guild_id)
+    cfg.update(await db.get_counting_state(guild_id))
+    return cfg
+
+
 def _format_result(val: Any) -> str:
     """Safely format numeric result without float conversion overflow."""
     s = str(val)
@@ -68,8 +76,8 @@ def _format_result(val: Any) -> str:
     return s
 
 
-@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
-@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.allowed_installs(guilds=True, users=True)
 class Counting(commands.GroupCog, name="counting", description="Configure the counting game"):
     """Server counting game cog."""
 
@@ -80,29 +88,11 @@ class Counting(commands.GroupCog, name="counting", description="Configure the co
         self._config_cache: Dict[int, Tuple[Dict[str, Any], float]] = {}
         self._cache_ttl: float = 300.0
 
-    async def cog_load(self) -> None:
-        """Ensure counting columns exist on startup/reload."""
-        db = await self._get_db()
-        if db and hasattr(db, "pool") and db.pool:
-            try:
-                await db.pool.execute(
-                    """
-                    ALTER TABLE counting ADD COLUMN IF NOT EXISTS channel_id BIGINT;
-                    ALTER TABLE counting ADD COLUMN IF NOT EXISTS current_count BIGINT NOT NULL DEFAULT 0;
-                    ALTER TABLE counting ADD COLUMN IF NOT EXISTS last_user_id BIGINT;
-                    ALTER TABLE counting ADD COLUMN IF NOT EXISTS last_message_id BIGINT DEFAULT NULL;
-                    ALTER TABLE counting ADD COLUMN IF NOT EXISTS high_score BIGINT NOT NULL DEFAULT 0;
-                    ALTER TABLE counting ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
-                    ALTER TABLE counting ALTER COLUMN current_count TYPE BIGINT;
-                    ALTER TABLE counting ALTER COLUMN high_score TYPE BIGINT;
-                    """
-                )
-            except Exception as e:
-                logger.debug(f"Auto-migration check on cog_load: {e}")
-
     def invalidate_config_cache(self, guild_id: int) -> None:
         """Clear cached counting config for a guild."""
         self._config_cache.pop(guild_id, None)
+        if getattr(self.bot, "guild_registry", None):
+            self.bot.guild_registry.invalidate(guild_id)
 
     def _get_lock(self, guild_id: int) -> asyncio.Lock:
         if guild_id not in self._locks:
@@ -110,12 +100,10 @@ class Counting(commands.GroupCog, name="counting", description="Configure the co
         return self._locks[guild_id]
 
     async def _get_db(self) -> Any:
-        if hasattr(self.bot, "get_db"):
-            return await self.bot.get_db()
         db = getattr(self.bot, "db_manager", None)
-        if not db and getattr(self.bot, "supabase_db", None):
+        if not db and getattr(self.bot, "db_pool", None):
             from utils.db import DatabaseManager
-            db = DatabaseManager(self.bot.supabase_db)
+            db = DatabaseManager(self.bot.db_pool)
         return db
 
     async def _get_config(self, guild_id: int, db: Optional[Any] = None) -> Dict[str, Any]:
@@ -139,17 +127,38 @@ class Counting(commands.GroupCog, name="counting", description="Configure the co
                 "high_score": 0,
             }
 
-        cfg = await db.get_counting_config(guild_id)
+        cfg = await load_counting(db, guild_id)
         self._config_cache[guild_id] = (cfg, now + self._cache_ttl)
         return cfg
 
-    def _check_admin(self, interaction: discord.Interaction) -> bool:
-        guild = interaction.guild
-        if not guild or not isinstance(interaction.user, discord.Member):
+    async def reset_game(self, guild_id: int) -> Tuple[bool, str, int]:
+        """Set the count back to 0 (high score kept). Shared by /counting reset, the dashboard and the AI.
+
+        Returns (ok, message, high_score).
+        """
+        db = await self._get_db()
+        if not db:
+            return False, "Database service is currently unavailable.", 0
+        async with self._get_lock(guild_id):
+            config = await db.get_module_config("counting", guild_id)
+            if not config or config.get("channel_id") is None:
+                return False, "Counting isn't set up yet for this server. Use `/counting setup` first.", 0
+            state = await db.get_counting_state(guild_id)
+            high_score = int(state.get("high_score") or 0)
+            await db.reset_count(guild_id)
+        self.invalidate_config_cache(guild_id)
+        try:
+            from utils.config_cache import ConfigCacheManager
+
+            ConfigCacheManager.invalidate_guild(self.bot, guild_id, "counting")
+        except Exception as e:
+            logger.debug(f"Counting config cache invalidation failed: {e}")
+        return True, f"Count reset to 0. High score kept: {high_score}.", high_score
+
+    def _check_admin(self, interaction: discord.Interaction, key: str) -> bool:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
             return False
-        if interaction.user.id == guild.owner_id:
-            return True
-        return interaction.user.guild_permissions.manage_guild
+        return perm_check(interaction.user, "counting", "commands", key)[0]
 
     async def _safe_react(self, message: discord.Message, emoji: str) -> None:
         try:
@@ -171,45 +180,30 @@ class Counting(commands.GroupCog, name="counting", description="Configure the co
     # SLASH COMMANDS
     # =========================================================================
 
-    @app_commands.command(name="setup", description="Open the interactive Counting Game Control Center")
-    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.command(name="setup", description="Set up and configure the counting game")
     @require_bot_in_guild()
     @command_cooldown(1, 3.0)
-    async def setup(self, interaction: discord.Interaction) -> None:
-        guild = interaction.guild
-        if not guild:
-            return
+    async def counting_setup_cmd(self, interaction: discord.Interaction) -> None:
+        """Open the counting setup panel (public; results are sent ephemerally)."""
+        from cogs.games.counting_ui import CountingSetupPanel
+        from utils.modules.panel import send_result
 
-        if not self._check_admin(interaction):
-            err_view = create_v2_card_view(
-                title="🔒 Permission Required",
-                description="You require the **Manage Server** permission to configure the Counting game.",
-                accent_color=discord.Color.red(),
-            )
-            await interaction.response.send_message(view=err_view, ephemeral=True)
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            await send_result(interaction, "Run this in a server.", ok=False)
             return
-
-        db = await self._get_db()
-        if not db:
-            err_view = create_v2_card_view(
-                title="⚠️ Service Unavailable",
-                description="Database service is currently unavailable.",
-                accent_color=discord.Color.orange(),
-            )
-            await interaction.response.send_message(view=err_view, ephemeral=True)
+        if not self._check_admin(interaction, "counting setup"):
+            await send_result(interaction, "You need **Manage Server** to set up counting.", ok=False)
             return
-
-        config = await self._get_config(guild.id, db=db)
-        from cogs.games.counting_ui import CountingDashboardView
-        dashboard = CountingDashboardView(self.bot, interaction.user.id, guild, config)
-        await interaction.response.send_message(view=dashboard)
+        if not await self._get_db():
+            await send_result(interaction, "The database is unavailable right now. Try again in a moment.", ok=False)
+            return
+        await CountingSetupPanel.open(interaction, self.bot)
 
     @app_commands.command(name="reset", description="Reset the count back to 0")
-    @app_commands.default_permissions(manage_guild=True)
     @require_bot_in_guild()
     @command_cooldown(1, 3.0)
     async def reset(self, interaction: discord.Interaction) -> None:
-        if not self._check_admin(interaction):
+        if not self._check_admin(interaction, "counting reset"):
             err_view = create_v2_card_view(
                 title="🔒 Permission Required",
                 description="You require the **Manage Server** permission to reset the Counting game.",
@@ -218,29 +212,14 @@ class Counting(commands.GroupCog, name="counting", description="Configure the co
             await interaction.response.send_message(view=err_view, ephemeral=True)
             return
 
+        if not interaction.guild_id:
+            return
         await interaction.response.defer()
-        db = await self._get_db()
-        if not db or not interaction.guild_id:
-            err_view = create_v2_card_view(
-                title="⚠️ Service Unavailable",
-                description="Database service is currently unavailable.",
-                accent_color=discord.Color.orange(),
-            )
-            await interaction.followup.send(view=err_view, ephemeral=True)
+        ok, msg, high_score = await self.reset_game(interaction.guild_id)
+        if not ok:
+            err_view = create_v2_card_view(title="Counting Not Configured" if "set up" in msg else "Service Unavailable", description=msg)
+            await interaction.followup.send(view=err_view, ephemeral="set up" not in msg)
             return
-
-        config = await self._get_config(interaction.guild_id, db=db)
-        if not config or config.get("channel_id") is None:
-            err_view = create_v2_card_view(
-                title="Counting Not Configured",
-                description="Counting isn't set up yet for this server. Use `/counting setup` first.",
-            )
-            await interaction.followup.send(view=err_view)
-            return
-
-        high_score = config.get("high_score") or 0
-        await db.reset_count(interaction.guild_id)
-        self.invalidate_config_cache(interaction.guild_id)
 
         desc = (
             f"{EMOJI_REPLY} The server counting score has been reset to **0**.\n"
@@ -253,11 +232,10 @@ class Counting(commands.GroupCog, name="counting", description="Configure the co
         await interaction.followup.send(view=reset_view)
 
     @app_commands.command(name="disable", description="Disable the counting game for this server")
-    @app_commands.default_permissions(manage_guild=True)
     @require_bot_in_guild()
     @command_cooldown(1, 3.0)
     async def disable(self, interaction: discord.Interaction) -> None:
-        if not self._check_admin(interaction):
+        if not self._check_admin(interaction, "counting disable"):
             err_view = create_v2_card_view(
                 title="🔒 Permission Required",
                 description="You require the **Manage Server** permission to disable the Counting game.",
@@ -277,12 +255,14 @@ class Counting(commands.GroupCog, name="counting", description="Configure the co
             await interaction.followup.send(view=err_view, ephemeral=True)
             return
 
-        await db.disable_counting_channel(interaction.guild_id)
+        from utils.gates import set_config_gate
+
+        await set_config_gate(self.bot, interaction.guild_id, counting=False)
         self.invalidate_config_cache(interaction.guild_id)
 
         card_view = create_v2_card_view(
             title="Counting Game Disabled",
-            description="The counting minigame has been disabled for this server.",
+            description="Counting is off. The channel and the count are kept, so `/counting setup` can turn it back on.",
             accent_color=COLOR_DEFAULT,
         )
         await interaction.followup.send(view=card_view)
@@ -333,6 +313,10 @@ class Counting(commands.GroupCog, name="counting", description="Configure the co
     async def on_message(self, message: discord.Message) -> None:
         if message.author.bot or not message.guild:
             return
+
+        if getattr(self.bot, "guild_registry", None):
+            if not await self.bot.guild_registry.is_config_active(message.guild.id, "counting"):
+                return
 
         # 1. Fast in-memory check (nanoseconds): bypass DB and lock for non-counting messages
         now = time.time()
@@ -434,6 +418,8 @@ class Counting(commands.GroupCog, name="counting", description="Configure the co
         """Anti-griefing: notify channel if the last valid count was deleted."""
         if payload.guild_id is None:
             return
+        if not await self.bot.guild_registry.is_config_active(payload.guild_id, "counting"):
+            return
 
         cfg = await self._get_config(payload.guild_id)
         if not cfg or cfg.get("channel_id") != payload.channel_id:
@@ -463,6 +449,8 @@ class Counting(commands.GroupCog, name="counting", description="Configure the co
             except (ValueError, TypeError):
                 guild_id = None
         if not guild_id:
+            return
+        if not await self.bot.guild_registry.is_config_active(guild_id, "counting"):
             return
 
         cfg = await self._get_config(guild_id)

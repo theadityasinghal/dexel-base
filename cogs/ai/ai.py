@@ -566,11 +566,11 @@ class AIChat(commands.GroupCog, name="ai", description="Configure AI chat, check
 
     async def _get_db(self) -> Any:
         if hasattr(self.bot, "get_db"):
-            return await self.bot.get_db()
+            return self.bot.get_db()
         db = getattr(self.bot, "db_manager", None)
-        if not db and getattr(self.bot, "supabase_db", None):
+        if not db and getattr(self.bot, "db_pool", None):
             from utils.db import DatabaseManager
-            db = DatabaseManager(self.bot.supabase_db)
+            db = DatabaseManager(self.bot.db_pool)
         return db
 
     async def _resolve_runner_for_request(

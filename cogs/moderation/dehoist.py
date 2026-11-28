@@ -1,6 +1,7 @@
 import asyncio
 import logging
-from typing import Optional, Any
+import time
+from typing import Optional, Any, Dict, Tuple
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -8,6 +9,7 @@ from discord.ext import commands
 from utils.dehoist_helper import check_member_dehoistable
 from utils.autolog_dispatcher import AutoLogDispatcher, deduplicator
 from utils.decorators import require_bot_in_guild
+from utils.permissions import check as perm_check
 from utils.rate_limiter import command_cooldown
 from utils.ui import (
     COLOR_DEFAULT,
@@ -16,7 +18,8 @@ from utils.ui import (
     EMOJI_REPLY,
     EMOJI_REPLYCONT,
 )
-from cogs.moderation.dehoist_ui import DehoistDashboardView
+from cogs.moderation.dehoist_ui import DehoistSetupPanel
+from utils.modules.panel import send_result
 
 logger = logging.getLogger("dexel.dehoist")
 
@@ -29,6 +32,24 @@ class Dehoist(commands.Cog):
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
+        self._config_cache: Dict[int, Tuple[float, Dict[str, Any]]] = {}
+
+    def invalidate_config_cache(self, guild_id: int) -> None:
+        """Invalidate the cached dehoist configuration for a guild."""
+        self._config_cache.pop(guild_id, None)
+        if getattr(self.bot, "guild_registry", None):
+            self.bot.guild_registry.invalidate(guild_id)
+
+    async def _get_cached_config(self, db: Any, guild_id: int) -> Dict[str, Any]:
+        """Fetch dehoist config with 60-second TTL in-memory caching."""
+        now = time.monotonic()
+        if guild_id in self._config_cache:
+            cached_at, cfg = self._config_cache[guild_id]
+            if now - cached_at < 60.0:
+                return cfg
+        cfg = await db.get_module_config("dehoist", guild_id)
+        self._config_cache[guild_id] = (now, cfg)
+        return cfg
 
     async def _get_db(self) -> Any:
         db = getattr(self.bot, "db_manager", None)
@@ -37,58 +58,21 @@ class Dehoist(commands.Cog):
             db = DatabaseManager(self.bot.db_pool)
         return db
 
-    # =========================================================================
-    # 1. PRIMARY SLASH COMMAND (/dehoist)
-    # =========================================================================
-    @app_commands.command(
-        name="dehoist",
-        description="Open the interactive Dehoist Control Center for server nickname sanitization & scans",
-    )
-    @app_commands.default_permissions(manage_nicknames=True)
+    @app_commands.command(name="dehoist", description="Clean names that start with symbols to jump to the top of the member list")
     @require_bot_in_guild()
     @command_cooldown(1, 3.0)
     async def dehoist(self, interaction: discord.Interaction) -> None:
-        """Open the interactive Components V2 Dehoist Control Center."""
+        """Open the Dehoist setup panel (public; results are sent ephemerally)."""
         if not interaction.guild or not isinstance(interaction.user, discord.Member):
-            container = create_v2_card_container(
-                title="❌ Server Only Command",
-                description="This command can only be executed within a Discord server.",
-                accent_color=discord.Color.red(),
-            )
-            view = ModernV2LayoutView()
-            view.add_item(container)
-            await interaction.response.send_message(view=view, ephemeral=True)
+            await send_result(interaction, "Run this in a server.", ok=False)
             return
-
-        # Check moderator permissions
-        if not interaction.user.guild_permissions.manage_nicknames and interaction.user.id != interaction.guild.owner_id:
-            container = create_v2_card_container(
-                title="🔒 Permission Required",
-                description="You require the **Manage Nicknames** permission to configure and run Dehoist operations.",
-                accent_color=discord.Color.red(),
-            )
-            view = ModernV2LayoutView()
-            view.add_item(container)
-            await interaction.response.send_message(view=view, ephemeral=True)
+        if not perm_check(interaction.user, "dehoist", "commands", "dehoist")[0]:
+            await send_result(interaction, "You need **Manage Nicknames** to use Dehoist.", ok=False)
             return
-
-        await interaction.response.defer()
-
-        db = await self._get_db()
-        if not db:
-            container = create_v2_card_container(
-                title="⚠️ Service Unavailable",
-                description="Database service is currently initializing or degraded. Please retry in a few moments.",
-                accent_color=discord.Color.orange(),
-            )
-            view = ModernV2LayoutView()
-            view.add_item(container)
-            await interaction.followup.send(view=view, ephemeral=True)
+        if not await self._get_db():
+            await send_result(interaction, "The database is unavailable right now. Try again in a moment.", ok=False)
             return
-
-        config = await db.get_dehoist_config(interaction.guild.id)
-        dashboard = DehoistDashboardView(self.bot, interaction.user.id, interaction.guild, config)
-        await interaction.followup.send(view=dashboard)
+        await DehoistSetupPanel.open(interaction, self.bot)
 
     # =========================================================================
     # 2. AUTONOMOUS BACKGROUND EVENT LISTENERS (Auto-Dehoist)
@@ -97,17 +81,18 @@ class Dehoist(commands.Cog):
     async def on_member_join(self, member: discord.Member) -> None:
         """Auto-dehoist new members on join if enabled."""
         guild = member.guild
+        if getattr(self.bot, "guild_registry", None):
+            if not await self.bot.guild_registry.is_config_active(guild.id, "dehoist"):
+                return
+
         db = await self._get_db()
         if not db:
             return
 
         try:
-            config = await db.get_dehoist_config(guild.id)
+            config = await self._get_cached_config(db, guild.id)
         except Exception as e:
             logger.debug(f"[Dehoist] Failed to fetch config on member join in guild {guild.id}: {e}")
-            return
-
-        if not config.get("auto_dehoist_enabled", False):
             return
 
         bot_member = guild.me
@@ -171,6 +156,10 @@ class Dehoist(commands.Cog):
             return
 
         guild = after.guild
+        if getattr(self.bot, "guild_registry", None):
+            if not await self.bot.guild_registry.is_config_active(guild.id, "dehoist"):
+                return
+
         if deduplicator.is_deduplicated(guild.id, after.id, "NICK_CHANGE"):
             return
 
@@ -179,12 +168,9 @@ class Dehoist(commands.Cog):
             return
 
         try:
-            config = await db.get_dehoist_config(guild.id)
+            config = await self._get_cached_config(db, guild.id)
         except Exception as e:
             logger.debug(f"[Dehoist] Failed to fetch config on member update in guild {guild.id}: {e}")
-            return
-
-        if not config.get("auto_dehoist_enabled", False):
             return
 
         bot_member = guild.me

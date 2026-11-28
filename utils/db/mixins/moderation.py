@@ -2,6 +2,7 @@ import asyncio
 from datetime import datetime, timezone, date, timedelta
 import json
 import logging
+import re
 from typing import Any, Dict, Optional, Tuple, List
 
 import asyncpg
@@ -91,100 +92,7 @@ class ModerationMixin:
             "SELECT guild_id, user_id FROM temp_bans WHERE unban_at <= NOW()"
         )
 
-    # --- AutoLog Configuration & Aggregated Stats (Supabase) ---
-    async def get_autolog_config(self, guild_id: int) -> Dict[str, Any]:
-        """Retrieve the AutoLog configuration for a guild with default fallbacks."""
-        row = await self.pool.fetchrow(
-            """
-            SELECT channel_id, enabled,
-                   log_bans, log_kicks, log_timeouts, log_unbans, log_slowmode,
-                   log_member_joins, log_member_leaves, log_member_role_changes, log_member_nick_changes,
-                   log_message_deletes, log_message_edits, log_bulk_deletes,
-                   log_channel_updates, log_role_updates, log_server_updates, log_invite_events,
-                   log_voice_events, log_automod
-            FROM autolog_config
-            WHERE guild_id = $1
-            """,
-            guild_id,
-        )
-        if not row:
-            return {
-                "guild_id": guild_id,
-                "channel_id": None,
-                "enabled": True,
-                "log_bans": True,
-                "log_kicks": True,
-                "log_timeouts": True,
-                "log_unbans": True,
-                "log_slowmode": True,
-                "log_member_joins": True,
-                "log_member_leaves": True,
-                "log_member_role_changes": True,
-                "log_member_nick_changes": True,
-                "log_message_deletes": True,
-                "log_message_edits": True,
-                "log_bulk_deletes": True,
-                "log_channel_updates": True,
-                "log_role_updates": True,
-                "log_server_updates": True,
-                "log_invite_events": True,
-                "log_voice_events": True,
-                "log_automod": True,
-            }
-
-        return {
-            "guild_id": guild_id,
-            "channel_id": row["channel_id"],
-            "enabled": bool(row["enabled"]),
-            "log_bans": bool(row["log_bans"]),
-            "log_kicks": bool(row["log_kicks"]),
-            "log_timeouts": bool(row["log_timeouts"]),
-            "log_unbans": bool(row["log_unbans"]),
-            "log_slowmode": bool(row["log_slowmode"]),
-            "log_member_joins": bool(row["log_member_joins"]),
-            "log_member_leaves": bool(row["log_member_leaves"]),
-            "log_member_role_changes": bool(row["log_member_role_changes"]),
-            "log_member_nick_changes": bool(row["log_member_nick_changes"]),
-            "log_message_deletes": bool(row["log_message_deletes"]),
-            "log_message_edits": bool(row["log_message_edits"]),
-            "log_bulk_deletes": bool(row["log_bulk_deletes"]),
-            "log_channel_updates": bool(row["log_channel_updates"]),
-            "log_role_updates": bool(row["log_role_updates"]),
-            "log_server_updates": bool(row["log_server_updates"]),
-            "log_invite_events": bool(row["log_invite_events"]),
-            "log_voice_events": bool(row["log_voice_events"]),
-            "log_automod": bool(row["log_automod"]),
-        }
-
-    async def update_autolog_config(self, guild_id: int, **kwargs) -> None:
-        """Update any subset of AutoLog configuration parameters atomically."""
-        if not kwargs:
-            return
-
-        columns = []
-        values = [guild_id]
-        idx = 2
-
-        for key, val in kwargs.items():
-            columns.append(f"{key} = ${idx}")
-            values.append(val)
-            idx += 1
-
-        cols_str = ", ".join(columns) + f", updated_at = NOW()"
-        insert_cols = ", ".join(["guild_id"] + list(kwargs.keys()))
-        insert_vals = ", ".join([f"${i}" for i in range(1, idx)])
-
-        query = f"""
-            INSERT INTO autolog_config ({insert_cols})
-            VALUES ({insert_vals})
-            ON CONFLICT (guild_id) DO UPDATE SET {cols_str}
-        """
-        await self.pool.execute(query, *values)
-
-    async def set_autolog_channel(self, guild_id: int, channel_id: Optional[int]) -> None:
-        """Set or disable the primary master AutoLog channel for a guild."""
-        await self.update_autolog_config(guild_id, channel_id=channel_id)
-
+    # --- AutoLog aggregated stats (settings: get_module_config("autolog", ...)) ---
     async def increment_autolog_count(self, guild_id: int, event_category: str, event_type: str) -> None:
         """Increment the daily event counter for an autolog event."""
         try:
@@ -219,7 +127,7 @@ class ModerationMixin:
             """
             SELECT event_category, event_type, SUM(count) as total
             FROM autolog_events_daily
-            WHERE guild_id = $1 AND day >= CURRENT_DATE - ($2 * INTERVAL '1 day')
+            WHERE guild_id = $1 AND day > CURRENT_DATE - ($2 * INTERVAL '1 day')  -- exactly `days` days, today included
             GROUP BY event_category, event_type
             ORDER BY total DESC
             """,
@@ -251,8 +159,9 @@ class ModerationMixin:
     async def remap_channel_id(self, guild_id: int, old_channel_id: int, new_channel_id: int) -> Dict[str, bool]:
         """Remaps an old channel ID to a new channel ID across server feature configs (e.g. after a nuke)."""
         remapped: Dict[str, bool] = {}
+
+        # 1. autolog_config
         try:
-            # 1. autolog_config
             res = await self.pool.execute(
                 "UPDATE autolog_config SET channel_id = $1 WHERE guild_id = $2 AND channel_id = $3",
                 new_channel_id,
@@ -261,8 +170,11 @@ class ModerationMixin:
             )
             if "UPDATE 1" in res:
                 remapped["autolog"] = True
+        except Exception as e:
+            logger.warning(f"[DB Remap] autolog failed for guild {guild_id}: {e}")
 
-            # 2. greetings_config (join_channel_id, leave_channel_id)
+        # 2. greetings_config (join_channel_id, leave_channel_id)
+        try:
             res = await self.pool.execute(
                 """
                 UPDATE greetings_config
@@ -276,8 +188,11 @@ class ModerationMixin:
             )
             if "UPDATE" in res and not res.endswith(" 0"):
                 remapped["greetings"] = True
+        except Exception as e:
+            logger.warning(f"[DB Remap] greetings failed for guild {guild_id}: {e}")
 
-            # 3. counting
+        # 3. counting
+        try:
             res = await self.pool.execute(
                 "UPDATE counting SET channel_id = $1 WHERE guild_id = $2 AND channel_id = $3",
                 new_channel_id,
@@ -286,8 +201,11 @@ class ModerationMixin:
             )
             if "UPDATE 1" in res:
                 remapped["counting"] = True
+        except Exception as e:
+            logger.warning(f"[DB Remap] counting failed for guild {guild_id}: {e}")
 
-            # 4. starboard_config & starboard_messages
+        # 4. starboard_config & starboard_messages
+        try:
             res = await self.pool.execute(
                 "UPDATE starboard_config SET channel_id = $1 WHERE guild_id = $2 AND channel_id = $3",
                 new_channel_id,
@@ -325,89 +243,128 @@ class ModerationMixin:
                 guild_id,
                 old_channel_id,
             )
+        except Exception as e:
+            logger.warning(f"[DB Remap] starboard failed for guild {guild_id}: {e}")
 
-            # 5. guild_ai_settings
+        # 5. ai_config
+        try:
             res = await self.pool.execute(
-                "UPDATE guild_ai_settings SET channel_id = $1 WHERE guild_id = $2 AND channel_id = $3",
+                "UPDATE ai_config SET channel_id = $1 WHERE guild_id = $2 AND channel_id = $3",
                 new_channel_id,
                 guild_id,
                 old_channel_id,
             )
             if "UPDATE 1" in res:
                 remapped["ai"] = True
-
         except Exception as e:
-            logger.error(f"[DB] Failed to remap channel {old_channel_id} -> {new_channel_id} in guild {guild_id}: {e}", exc_info=True)
+            logger.warning(f"[DB Remap] ai_config failed for guild {guild_id}: {e}")
+
+        # 6. music_config (dedicated_channel_id)
+        try:
+            res = await self.pool.execute(
+                "UPDATE music_config SET dedicated_channel_id = $1 WHERE guild_id = $2 AND dedicated_channel_id = $3",
+                new_channel_id,
+                guild_id,
+                old_channel_id,
+            )
+            if "UPDATE 1" in res:
+                remapped["music"] = True
+        except Exception as e:
+            logger.warning(f"[DB Remap] music_config failed for guild {guild_id}: {e}")
+
+        # 7. guild_activity_settings (dedicated_channel_id)
+        try:
+            res = await self.pool.execute(
+                "UPDATE guild_activity_settings SET dedicated_channel_id = $1 WHERE guild_id = $2 AND dedicated_channel_id = $3",
+                new_channel_id,
+                guild_id,
+                old_channel_id,
+            )
+            if "UPDATE 1" in res:
+                remapped["activity"] = True
+        except Exception as e:
+            logger.warning(f"[DB Remap] guild_activity_settings failed for guild {guild_id}: {e}")
+
+        # 8. ticket_configs (panel_channel_id, log_channel_id)
+        try:
+            res = await self.pool.execute(
+                """
+                UPDATE ticket_configs
+                SET panel_channel_id = CASE WHEN panel_channel_id = $1 THEN $2 ELSE panel_channel_id END,
+                    log_channel_id = CASE WHEN log_channel_id = $1 THEN $2 ELSE log_channel_id END
+                WHERE guild_id = $3 AND (panel_channel_id = $1 OR log_channel_id = $1)
+                """,
+                old_channel_id,
+                new_channel_id,
+                guild_id,
+            )
+            if "UPDATE" in res and not res.endswith(" 0"):
+                remapped["tickets"] = True
+        except Exception as e:
+            logger.warning(f"[DB Remap] ticket_configs failed for guild {guild_id}: {e}")
+
+        # 9. feed_subscriptions (channel_id)
+        try:
+            res = await self.pool.execute(
+                "UPDATE feed_subscriptions SET channel_id = $1 WHERE guild_id = $2 AND channel_id = $3",
+                new_channel_id,
+                guild_id,
+                old_channel_id,
+            )
+            if "UPDATE" in res and not res.endswith(" 0"):
+                remapped["feeds"] = True
+        except Exception as e:
+            logger.warning(f"[DB Remap] feed_subscriptions failed for guild {guild_id}: {e}")
+
+        # 10. sticky_messages (channel_id)
+        try:
+            res = await self.pool.execute(
+                "UPDATE sticky_messages SET channel_id = $1, last_message_id = NULL WHERE guild_id = $2 AND channel_id = $3",
+                new_channel_id,
+                guild_id,
+                old_channel_id,
+            )
+            if "UPDATE 1" in res:
+                remapped["sticky"] = True
+        except Exception as e:
+            logger.warning(f"[DB Remap] sticky_messages failed for guild {guild_id}: {e}")
+
         return remapped
 
-    # --- Dehoist Configuration (Supabase) ---
-    async def get_dehoist_config(self, guild_id: int) -> Dict[str, Any]:
-        """Retrieve the Dehoist configuration for a guild with default fallbacks."""
-        row = await self.pool.fetchrow(
+    # --- Global Blacklists (Users / Guilds) ---
+    async def add_blacklist(self, target_id: int, target_type: str, reason: str, created_by: int) -> None:
+        """Adds or updates a blacklist entry for a user or guild."""
+        await self.pool.execute(
             """
-            SELECT auto_dehoist_enabled, action_mode, fallback_name,
-                   custom_hoist_chars, exempt_roles, ignore_bots, log_actions
-            FROM dehoist_config
-            WHERE guild_id = $1
+            INSERT INTO bot_blacklists (target_id, target_type, reason, created_by, created_at)
+            VALUES ($1, $2, $3, $4, NOW())
+            ON CONFLICT (target_id, target_type)
+            DO UPDATE SET reason = EXCLUDED.reason, created_by = EXCLUDED.created_by, created_at = NOW();
             """,
-            guild_id,
+            target_id,
+            target_type.lower(),
+            reason or "Violation of bot rules / abuse",
+            created_by,
         )
-        if not row:
-            return {
-                "guild_id": guild_id,
-                "auto_dehoist_enabled": False,
-                "action_mode": "strip",
-                "fallback_name": "Dehoisted {username}",
-                "custom_hoist_chars": "",
-                "exempt_roles": [],
-                "ignore_bots": True,
-                "log_actions": True,
-            }
 
-        exempt_roles = row["exempt_roles"]
-        if isinstance(exempt_roles, str):
-            try:
-                exempt_roles = json.loads(exempt_roles)
-            except Exception:
-                exempt_roles = []
-        elif not isinstance(exempt_roles, list):
-            exempt_roles = []
+    async def remove_blacklist(self, target_id: int, target_type: str) -> bool:
+        """Removes a blacklist entry for a user or guild. Returns True if removed."""
+        res = await self.pool.execute(
+            """
+            DELETE FROM bot_blacklists
+            WHERE target_id = $1 AND target_type = $2;
+            """,
+            target_id,
+            target_type.lower(),
+        )
+        return "DELETE 1" in res
 
-        return {
-            "guild_id": guild_id,
-            "auto_dehoist_enabled": bool(row["auto_dehoist_enabled"]),
-            "action_mode": str(row["action_mode"] or "strip"),
-            "fallback_name": str(row["fallback_name"] or "Dehoisted {username}"),
-            "custom_hoist_chars": str(row["custom_hoist_chars"] or ""),
-            "exempt_roles": exempt_roles,
-            "ignore_bots": bool(row["ignore_bots"]),
-            "log_actions": bool(row["log_actions"]),
-        }
-
-    async def update_dehoist_config(self, guild_id: int, **kwargs) -> None:
-        """Update any subset of Dehoist configuration parameters atomically."""
-        if not kwargs:
-            return
-
-        columns = []
-        values = [guild_id]
-        idx = 2
-
-        for key, val in kwargs.items():
-            if key == "exempt_roles" and isinstance(val, (list, tuple, set)):
-                val = json.dumps(list(val))
-            columns.append(f"{key} = ${idx}")
-            values.append(val)
-            idx += 1
-
-        cols_str = ", ".join(columns) + f", updated_at = NOW()"
-        insert_cols = ", ".join(["guild_id"] + list(kwargs.keys()))
-        insert_vals = ", ".join([f"${i}" for i in range(1, idx)])
-
-        query = f"""
-            INSERT INTO dehoist_config ({insert_cols})
-            VALUES ({insert_vals})
-            ON CONFLICT (guild_id) DO UPDATE SET {cols_str}
-        """
-        await self.pool.execute(query, *values)
-
+    async def load_all_blacklists(self) -> list[asyncpg.Record]:
+        """Fetches all active blacklist entries."""
+        return await self.pool.fetch(
+            """
+            SELECT target_id, target_type, reason, created_at, created_by
+            FROM bot_blacklists
+            ORDER BY created_at DESC;
+            """
+        )

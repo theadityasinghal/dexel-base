@@ -13,52 +13,7 @@ class InvitesMixin:
     pool: Any
 
     # --- Invite Tracking System (Supabase / Postgres) ---
-    async def get_invite_config(self, guild_id: int) -> Dict[str, Any]:
-        """Fetch invite tracking configuration for a guild with defaults."""
-        row = await self.pool.fetchrow(
-            """
-            SELECT enabled, fake_threshold_days, dont_count_rejoins
-            FROM invite_config
-            WHERE guild_id = $1
-            """,
-            guild_id,
-        )
-        if not row:
-            return {
-                "enabled": True,
-                "fake_threshold_days": 3,
-                "dont_count_rejoins": True,
-            }
-        return {
-            "enabled": bool(row["enabled"]),
-            "fake_threshold_days": int(row["fake_threshold_days"]),
-            "dont_count_rejoins": bool(row["dont_count_rejoins"]),
-        }
-
-    async def update_invite_config(self, guild_id: int, **kwargs) -> None:
-        """Update invite tracking configuration for a guild."""
-        if not kwargs:
-            return
-
-        columns = []
-        values = [guild_id]
-        idx = 2
-
-        for key, val in kwargs.items():
-            columns.append(f"{key} = ${idx}")
-            values.append(val)
-            idx += 1
-
-        cols_str = ", ".join(columns) + ", updated_at = NOW()"
-        insert_cols = ", ".join(["guild_id"] + list(kwargs.keys()))
-        insert_vals = ", ".join([f"${i}" for i in range(1, idx)])
-
-        query = f"""
-            INSERT INTO invite_config ({insert_cols})
-            VALUES ({insert_vals})
-            ON CONFLICT (guild_id) DO UPDATE SET {cols_str}
-        """
-        await self.pool.execute(query, *values)
+    # Invite settings are read and written with get_module_config / update_module_config (utils/modules/specs/invites.py).
 
     async def get_invite_roles(self, guild_id: int) -> List[asyncpg.Record]:
         """Fetch all invite role milestone tiers for a guild ordered by threshold ascending."""
@@ -113,22 +68,58 @@ class InvitesMixin:
         net = reg - leaves - fakes
         return {"regular": reg, "leaves": leaves, "fakes": fakes, "net": net}
 
-    async def get_user_invite_rank(self, guild_id: int, user_id: int) -> Tuple[int, int]:
+    async def get_user_invite_rank(
+        self,
+        guild_id: int,
+        user_id: int,
+        since_dt: Optional[datetime] = None,
+    ) -> Tuple[int, int]:
         """Return (user_rank, total_recruiters) in the guild based on Net Invites."""
-        records = await self.pool.fetch(
-            """
-            SELECT user_id, (regular - leaves - fakes) as net
-            FROM member_invites
-            WHERE guild_id = $1 AND regular > 0
-            ORDER BY net DESC, regular DESC, user_id ASC
-            """,
-            guild_id,
-        )
-        total = len(records)
-        for rank, rec in enumerate(records, start=1):
-            if rec["user_id"] == user_id:
-                return rank, total
-        return 0, total
+        if since_dt:
+            row = await self.pool.fetchrow(
+                """
+                WITH ranked AS (
+                    SELECT
+                        inviter_id as user_id,
+                        (COUNT(*) - COUNT(*) FILTER (WHERE is_left = TRUE AND is_fake = FALSE) - COUNT(*) FILTER (WHERE is_fake = TRUE)) as net,
+                        COUNT(*) as regular,
+                        ROW_NUMBER() OVER (
+                            ORDER BY (COUNT(*) - COUNT(*) FILTER (WHERE is_left = TRUE AND is_fake = FALSE) - COUNT(*) FILTER (WHERE is_fake = TRUE)) DESC,
+                                     COUNT(*) DESC,
+                                     inviter_id ASC
+                        ) as rank
+                    FROM invite_joins_ledger
+                    WHERE guild_id = $1 AND inviter_id IS NOT NULL AND inviter_id <> joined_user_id AND source_type = 'invite' AND joined_at >= $2
+                    GROUP BY inviter_id
+                )
+                SELECT
+                    COALESCE((SELECT rank FROM ranked WHERE user_id = $3), 0) as user_rank,
+                    (SELECT COUNT(*) FROM ranked) as total_recruiters
+                """,
+                guild_id,
+                since_dt,
+                user_id,
+            )
+        else:
+            row = await self.pool.fetchrow(
+                """
+                WITH ranked AS (
+                    SELECT
+                        user_id,
+                        ROW_NUMBER() OVER (ORDER BY (regular - leaves - fakes) DESC, regular DESC, user_id ASC) as rank
+                    FROM member_invites
+                    WHERE guild_id = $1 AND regular > 0
+                )
+                SELECT
+                    COALESCE((SELECT rank FROM ranked WHERE user_id = $2), 0) as user_rank,
+                    (SELECT COUNT(*) FROM ranked) as total_recruiters
+                """,
+                guild_id,
+                user_id,
+            )
+        if not row:
+            return 0, 0
+        return int(row["user_rank"] or 0), int(row["total_recruiters"] or 0)
 
     async def get_invite_leaderboard(
         self,
@@ -144,11 +135,11 @@ class InvitesMixin:
                 SELECT
                     inviter_id as user_id,
                     COUNT(*) as regular,
-                    COUNT(*) FILTER (WHERE is_left = TRUE) as leaves,
+                    COUNT(*) FILTER (WHERE is_left = TRUE AND is_fake = FALSE) as leaves,
                     COUNT(*) FILTER (WHERE is_fake = TRUE) as fakes,
-                    (COUNT(*) - COUNT(*) FILTER (WHERE is_left = TRUE) - COUNT(*) FILTER (WHERE is_fake = TRUE)) as net
+                    (COUNT(*) - COUNT(*) FILTER (WHERE is_left = TRUE AND is_fake = FALSE) - COUNT(*) FILTER (WHERE is_fake = TRUE)) as net
                 FROM invite_joins_ledger
-                WHERE guild_id = $1 AND inviter_id IS NOT NULL AND source_type = 'invite' AND joined_at >= $2
+                WHERE guild_id = $1 AND inviter_id IS NOT NULL AND inviter_id <> joined_user_id AND source_type = 'invite' AND joined_at >= $2
                 GROUP BY inviter_id
                 ORDER BY net DESC, regular DESC, user_id ASC
                 LIMIT $3 OFFSET $4
@@ -189,7 +180,7 @@ class InvitesMixin:
                 """
                 SELECT COUNT(DISTINCT inviter_id) as count
                 FROM invite_joins_ledger
-                WHERE guild_id = $1 AND inviter_id IS NOT NULL AND source_type = 'invite' AND joined_at >= $2
+                WHERE guild_id = $1 AND inviter_id IS NOT NULL AND inviter_id <> joined_user_id AND source_type = 'invite' AND joined_at >= $2
                 """,
                 guild_id,
                 since_dt,
@@ -255,6 +246,32 @@ class InvitesMixin:
         )
         return [r["user_id"] for r in rows]
 
+    async def get_all_recruiter_stats(self, guild_id: int) -> Dict[int, int]:
+        """Fetch dictionary of user_id -> net invites for all recruiters in the guild."""
+        rows = await self.pool.fetch(
+            """
+            SELECT user_id, (regular - leaves - fakes) as net
+            FROM member_invites
+            WHERE guild_id = $1
+            """,
+            guild_id,
+        )
+        return {r["user_id"]: int(r["net"]) for r in rows}
+
+    async def get_user_prior_join(self, guild_id: int, user_id: int) -> Optional[asyncpg.Record]:
+        """Fetch the latest prior join record for a user in the guild."""
+        return await self.pool.fetchrow(
+            """
+            SELECT id, inviter_id, source_type, is_fake
+            FROM invite_joins_ledger
+            WHERE guild_id = $1 AND joined_user_id = $2
+            ORDER BY joined_at DESC
+            LIMIT 1
+            """,
+            guild_id,
+            user_id,
+        )
+
     async def has_user_joined_before(self, guild_id: int, user_id: int) -> bool:
         """Check if user has a prior record in the guild's join ledger."""
         row = await self.pool.fetchrow(
@@ -319,7 +336,7 @@ class InvitesMixin:
         # Find latest active join record
         row = await self.pool.fetchrow(
             """
-            SELECT id, inviter_id, source_type
+            SELECT id, inviter_id, source_type, is_fake
             FROM invite_joins_ledger
             WHERE guild_id = $1 AND joined_user_id = $2 AND is_left = FALSE
             ORDER BY joined_at DESC
@@ -334,6 +351,7 @@ class InvitesMixin:
         ledger_id = row["id"]
         inviter_id = row["inviter_id"]
         source_type = row["source_type"]
+        is_fake = bool(row["is_fake"])
 
         # Mark ledger row as left
         await self.pool.execute(
@@ -341,8 +359,8 @@ class InvitesMixin:
             ledger_id,
         )
 
-        # Increment leaves count for the inviter
-        if inviter_id and source_type == "invite":
+        # Increment leaves count for the inviter ONLY if the join was NOT fake (prevents double deduction)
+        if inviter_id and source_type == "invite" and not is_fake:
             await self.pool.execute(
                 """
                 UPDATE member_invites
@@ -357,11 +375,15 @@ class InvitesMixin:
         return None
 
     async def record_guild_member_count(self, guild_id: int, member_count: int) -> None:
-        """Record a time-series snapshot of the server's total member count."""
+        """Store the member count only when it changed since the last stored value (hour buckets). Readers treat the
+        series as steps: a value holds until the next row."""
         await self.pool.execute(
             """
             INSERT INTO guild_member_count_history (guild_id, member_count, recorded_at)
-            VALUES ($1, $2, NOW())
+            SELECT $1, $2, date_trunc('hour', NOW())
+            WHERE COALESCE((SELECT member_count FROM guild_member_count_history WHERE guild_id = $1
+                            ORDER BY recorded_at DESC LIMIT 1), -1) <> $2
+            ON CONFLICT (guild_id, recorded_at) DO UPDATE SET member_count = EXCLUDED.member_count
             """,
             guild_id,
             member_count,
@@ -371,28 +393,23 @@ class InvitesMixin:
         self,
         guild_id: int,
         since_dt: Optional[datetime] = None,
-    ) -> List[asyncpg.Record]:
-        """Fetch member count history for time-series graphing."""
-        if since_dt:
-            return await self.pool.fetch(
-                """
-                SELECT member_count, recorded_at
-                FROM guild_member_count_history
-                WHERE guild_id = $1 AND recorded_at >= $2
-                ORDER BY recorded_at ASC
-                """,
-                guild_id,
-                since_dt,
-            )
-        return await self.pool.fetch(
+    ) -> List[Dict[str, Any]]:
+        """Member count changes for graphs, oldest first. With `since_dt`, the value in force at that moment comes
+        first (stamped `since_dt`), so a quiet range still has a starting point."""
+        rows = await self.pool.fetch(
             """
-            SELECT member_count, recorded_at
-            FROM guild_member_count_history
-            WHERE guild_id = $1
+            (SELECT member_count, $2::timestamptz AS recorded_at FROM guild_member_count_history
+             WHERE guild_id = $1 AND $2::timestamptz IS NOT NULL AND recorded_at < $2
+             ORDER BY recorded_at DESC LIMIT 1)
+            UNION ALL
+            (SELECT member_count, recorded_at FROM guild_member_count_history
+             WHERE guild_id = $1 AND ($2::timestamptz IS NULL OR recorded_at >= $2))
             ORDER BY recorded_at ASC
             """,
             guild_id,
+            since_dt,
         )
+        return [dict(r) for r in rows]
 
     async def get_user_invite_history(
         self,
@@ -429,25 +446,36 @@ class InvitesMixin:
         guild_id: int,
         since_dt: Optional[datetime] = None,
     ) -> Dict[str, Any]:
-        """Fetch high-level server invite analytics."""
-        time_clause = "AND joined_at >= $2" if since_dt else ""
-        params: List[Any] = [guild_id]
+        """Fetch high-level server invite analytics with accurate departure filtering."""
         if since_dt:
-            params.append(since_dt)
-
-        row = await self.pool.fetchrow(
-            f"""
-            SELECT
-                COUNT(*) as total_joins,
-                COUNT(*) FILTER (WHERE is_fake = TRUE) as total_fakes,
-                COUNT(*) FILTER (WHERE is_left = TRUE) as total_leaves,
-                COUNT(*) FILTER (WHERE source_type = 'vanity') as vanity_joins,
-                COUNT(DISTINCT inviter_id) FILTER (WHERE inviter_id IS NOT NULL) as active_recruiters
-            FROM invite_joins_ledger
-            WHERE guild_id = $1 {time_clause}
-            """,
-            *params,
-        )
+            row = await self.pool.fetchrow(
+                """
+                SELECT
+                    COUNT(*) FILTER (WHERE joined_at >= $2) as total_joins,
+                    COUNT(*) FILTER (WHERE is_fake = TRUE AND joined_at >= $2) as total_fakes,
+                    COUNT(*) FILTER (WHERE is_left = TRUE AND left_at >= $2) as total_leaves,
+                    COUNT(*) FILTER (WHERE source_type = 'vanity' AND joined_at >= $2) as vanity_joins,
+                    COUNT(DISTINCT inviter_id) FILTER (WHERE inviter_id IS NOT NULL AND joined_at >= $2) as active_recruiters
+                FROM invite_joins_ledger
+                WHERE guild_id = $1
+                """,
+                guild_id,
+                since_dt,
+            )
+        else:
+            row = await self.pool.fetchrow(
+                """
+                SELECT
+                    COUNT(*) as total_joins,
+                    COUNT(*) FILTER (WHERE is_fake = TRUE) as total_fakes,
+                    COUNT(*) FILTER (WHERE is_left = TRUE) as total_leaves,
+                    COUNT(*) FILTER (WHERE source_type = 'vanity') as vanity_joins,
+                    COUNT(DISTINCT inviter_id) FILTER (WHERE inviter_id IS NOT NULL) as active_recruiters
+                FROM invite_joins_ledger
+                WHERE guild_id = $1
+                """,
+                guild_id,
+            )
         if not row:
             return {
                 "total_joins": 0,
@@ -490,4 +518,9 @@ class InvitesMixin:
             guild_id,
             enabled,
         )
+        try:
+            from utils.config_cache import ConfigCacheManager
+            ConfigCacheManager.clear_api_cache(guild_id)
+        except Exception:
+            pass
 

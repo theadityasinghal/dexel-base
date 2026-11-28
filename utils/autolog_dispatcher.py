@@ -2,11 +2,13 @@ import asyncio
 from datetime import datetime, timezone
 import logging
 import time
-from typing import Optional, Any, Dict, Set, Union
+from typing import Optional, Any, Dict, Set, Union, Tuple
 import discord
 from discord.ext import commands
 
 from utils.ui import COLOR_DEFAULT, ModernV2LayoutView, create_v2_card_view, create_v2_card_container
+from utils.members import resolve_member
+from utils.permissions import check as perm_check
 
 logger = logging.getLogger("dexel.autolog")
 
@@ -27,6 +29,10 @@ class ActionDeduplicator:
         self._cleanup()
         key = f"{guild_id}:{target_id}:{action.lower()}"
         self._cache[key] = time.monotonic()
+
+    def unmark_action(self, guild_id: int, target_id: int, action: str) -> None:
+        key = f"{guild_id}:{target_id}:{action.lower()}"
+        self._cache.pop(key, None)
 
     def is_deduplicated(self, guild_id: int, target_id: int, action: str) -> bool:
         self._cleanup()
@@ -68,7 +74,7 @@ class ModActionLogView(ModernV2LayoutView):
         if self.card_container:
             self.add_item(self.card_container)
 
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
+        container = discord.ui.Container()
         row = discord.ui.ActionRow()
 
         if self.action_type in ("BAN", "TEMPBAN"):
@@ -107,37 +113,27 @@ class ModActionLogView(ModernV2LayoutView):
             await interaction.response.send_message("This action can only be performed in a server.", ephemeral=True)
             return
 
-        if not interaction.user.guild_permissions.ban_members and not interaction.user.guild_permissions.administrator:
-            await interaction.response.send_message("❌ You lack `Ban Members` permission to unban this user.", ephemeral=True)
+        allowed, reason = perm_check(interaction.user, "moderation", "components", "log_unban")
+        if not allowed:
+            await interaction.response.send_message(reason, ephemeral=True)
             return
 
         await interaction.response.defer(ephemeral=True)
 
+        # Same service as /unban: deduplicator, unban, mod log, tempban cleanup and AutoLog.
+        cog = self.bot.get_cog("Moderation")
+        if cog is None:
+            await interaction.followup.send("❌ Moderation isn't loaded right now. Try again in a moment.", ephemeral=True)
+            return
         try:
-            user_obj = discord.Object(id=self.target_id)
-            await interaction.guild.unban(user_obj, reason=f"Unbanned via AutoLog interactive button by {interaction.user}")
-        except discord.NotFound:
-            await interaction.followup.send("❌ This user is not currently banned.", ephemeral=True)
+            user_obj = await self.bot.fetch_user(self.target_id)
+        except discord.HTTPException:
+            await interaction.followup.send("❌ I couldn't find that user.", ephemeral=True)
             return
-        except discord.Forbidden:
-            await interaction.followup.send("❌ I do not have permissions to unban users.", ephemeral=True)
+        ok, msg, _ = await cog.unban_user(interaction.guild, interaction.user, user_obj, reason="Unbanned with the AutoLog button")
+        if not ok:
+            await interaction.followup.send(f"❌ {msg}", ephemeral=True)
             return
-        except discord.HTTPException as e:
-            await interaction.followup.send(f"❌ Failed to unban user: {e}", ephemeral=True)
-            return
-
-        db = getattr(self.bot, "db_manager", None)
-        if db:
-            await db.add_mod_log(
-                guild_id=self.guild_id,
-                target_id=self.target_id,
-                moderator_id=interaction.user.id,
-                action_type="UNBAN",
-                reason=f"Unbanned via AutoLog interactive button by {interaction.user}",
-            )
-            await db.remove_temp_ban(self.guild_id, self.target_id)
-
-        deduplicator.mark_action(self.guild_id, self.target_id, "UNBAN")
 
         self.disabled_state = f"Unbanned by {interaction.user.name}"
         self._setup_buttons()
@@ -155,40 +151,27 @@ class ModActionLogView(ModernV2LayoutView):
             await interaction.response.send_message("This action can only be performed in a server.", ephemeral=True)
             return
 
-        if not interaction.user.guild_permissions.moderate_members and not interaction.user.guild_permissions.administrator:
-            await interaction.response.send_message("❌ You lack `Moderate Members` permission to remove timeouts.", ephemeral=True)
+        allowed, reason = perm_check(interaction.user, "moderation", "components", "log_untimeout")
+        if not allowed:
+            await interaction.response.send_message(reason, ephemeral=True)
             return
 
         await interaction.response.defer(ephemeral=True)
 
-        target_member = interaction.guild.get_member(self.target_id)
+        target_member = await resolve_member(interaction.guild, self.target_id)
         if not target_member:
-            try:
-                target_member = await interaction.guild.fetch_member(self.target_id)
-            except (discord.NotFound, discord.HTTPException):
-                await interaction.followup.send("❌ Target member is no longer in this server.", ephemeral=True)
-                return
-
-        try:
-            await target_member.timeout(None, reason=f"Timeout removed via AutoLog interactive button by {interaction.user}")
-        except discord.Forbidden:
-            await interaction.followup.send("❌ I do not have permissions to remove timeouts for this user.", ephemeral=True)
-            return
-        except discord.HTTPException as e:
-            await interaction.followup.send(f"❌ Failed to lift timeout: {e}", ephemeral=True)
+            await interaction.followup.send("❌ Target member is no longer in this server.", ephemeral=True)
             return
 
-        db = getattr(self.bot, "db_manager", None)
-        if db:
-            await db.add_mod_log(
-                guild_id=self.guild_id,
-                target_id=self.target_id,
-                moderator_id=interaction.user.id,
-                action_type="UNTIMEOUT",
-                reason=f"Timeout lifted via AutoLog interactive button by {interaction.user}",
-            )
-
-        deduplicator.mark_action(self.guild_id, self.target_id, "UNTIMEOUT")
+        # Same service as /untimeout: hierarchy, deduplicator, timeout removal, mod log and AutoLog.
+        cog = self.bot.get_cog("Moderation")
+        if cog is None:
+            await interaction.followup.send("❌ Moderation isn't loaded right now. Try again in a moment.", ephemeral=True)
+            return
+        ok, msg, _ = await cog.untimeout_member(interaction.guild, interaction.user, target_member, reason="Timeout removed with the AutoLog button")
+        if not ok:
+            await interaction.followup.send(f"❌ {msg}", ephemeral=True)
+            return
 
         self.disabled_state = f"Timeout Removed by {interaction.user.name}"
         self._setup_buttons()
@@ -206,8 +189,9 @@ class ModActionLogView(ModernV2LayoutView):
             await interaction.response.send_message("This action can only be performed in a server.", ephemeral=True)
             return
 
-        if not interaction.user.guild_permissions.moderate_members and not interaction.user.guild_permissions.administrator:
-            await interaction.response.send_message("❌ You lack `Moderate Members` permission to view moderation history.", ephemeral=True)
+        allowed, reason = perm_check(interaction.user, "moderation", "components", "log_history")
+        if not allowed:
+            await interaction.response.send_message(reason, ephemeral=True)
             return
 
         await interaction.response.defer(ephemeral=True)
@@ -222,7 +206,6 @@ class ModActionLogView(ModernV2LayoutView):
             view = create_v2_card_view(
                 title="Moderation History",
                 description=f"No moderation history recorded for <@{self.target_id}>.",
-                accent_color=COLOR_DEFAULT,
             )
             await interaction.followup.send(view=view, ephemeral=True)
             return
@@ -245,10 +228,9 @@ class ModActionLogView(ModernV2LayoutView):
             lines.append(f"**{badge}** by {mod_str} (<t:{created_ts}:R>)\n└ *Reason:* {reason_str}")
 
         view = create_v2_card_view(
-            title=f"Moderation History — User {self.target_id}",
+            title=f"Moderation History: User {self.target_id}",
             description="\n\n".join(lines),
             footer=f"Showing recent {len(logs)} records",
-            accent_color=COLOR_DEFAULT,
         )
         await interaction.followup.send(view=view, ephemeral=True)
 
@@ -257,8 +239,61 @@ class ModActionLogView(ModernV2LayoutView):
 class AutoLogDispatcher:
     """Centralized dispatcher to deliver structured Components V2 cards to the single master autolog channel."""
 
-    @staticmethod
+    _config_cache: Dict[int, Tuple[float, Dict[str, Any]]] = {}
+    _clearing_channels: Set[int] = set()
+
+    @classmethod
+    async def _clear_channel_if_deleted(cls, db: Any, guild_id: int) -> None:
+        """Atomically clear deleted log channel from database with in-memory throttling."""
+        if guild_id in cls._clearing_channels:
+            return
+        cls._clearing_channels.add(guild_id)
+        try:
+            cls.invalidate_config_cache(guild_id)
+            if db:
+                await db.update_module_config("autolog", guild_id, channel_id=None)
+        except Exception as e:
+            logger.debug(f"[AutoLog] Error clearing deleted channel for guild {guild_id}: {e}")
+        finally:
+            cls._clearing_channels.discard(guild_id)
+
+    @classmethod
+    def invalidate_config_cache(cls, guild_id: int) -> None:
+        """Invalidate the cached autolog configuration for a guild."""
+        cls._config_cache.pop(guild_id, None)
+        try:
+            from utils.config_cache import ConfigCacheManager
+            ConfigCacheManager.invalidate_guild(None, guild_id, "autolog")
+        except Exception:
+            pass
+
+    @classmethod
+    async def is_active(cls, bot: commands.Bot, guild_id: Optional[int]) -> bool:
+        """Fast-path check whether autolog is active for a guild."""
+        if not guild_id:
+            return False
+        if getattr(bot, "guild_registry", None):
+            return await bot.guild_registry.is_config_active(guild_id, "autolog")
+        return False
+
+    # Backward-compatible alias
+    invalidate_cache = invalidate_config_cache
+
+    @classmethod
+    async def _get_cached_config(cls, db: Any, guild_id: int) -> Dict[str, Any]:
+        """Fetch autolog config with 60-second TTL in-memory caching."""
+        now = time.monotonic()
+        if guild_id in cls._config_cache:
+            cached_at, cfg = cls._config_cache[guild_id]
+            if now - cached_at < 60.0:
+                return cfg
+        cfg = await db.get_module_config("autolog", guild_id)
+        cls._config_cache[guild_id] = (now, cfg)
+        return cfg
+
+    @classmethod
     async def dispatch(
+        cls,
         bot: commands.Bot,
         guild: discord.Guild,
         event_category: str,
@@ -281,13 +316,13 @@ class AutoLogDispatcher:
             return None
 
         try:
-            config = await db.get_autolog_config(guild.id)
+            config = await cls._get_cached_config(db, guild.id)
         except Exception as e:
             logger.error(f"[AutoLog] Failed to fetch autolog config for guild {guild.id} ({guild.name}): {e}", exc_info=True)
             return None
 
         # Check if master logging is enabled
-        if not config.get("enabled", True):
+        if not config.get("enabled", False):
             logger.debug(f"[AutoLog] Skipped '{event_type}' for guild {guild.id} ({guild.name}): Master AutoLog is disabled.")
             return None
 
@@ -306,7 +341,11 @@ class AutoLogDispatcher:
         if not channel:
             try:
                 channel = await bot.fetch_channel(channel_id)
-            except (discord.NotFound, discord.HTTPException) as e:
+            except discord.NotFound:
+                logger.warning(f"[AutoLog] Guild {guild.id} ({guild.name}) configured channel {channel_id} was deleted (404 Not Found). Invalidation in progress.")
+                asyncio.create_task(cls._clear_channel_if_deleted(db, guild.id))
+                return None
+            except discord.HTTPException as e:
                 logger.warning(f"[AutoLog] Guild {guild.id} ({guild.name}) configured channel {channel_id} could not be fetched: {e}")
                 return None
 
@@ -314,14 +353,11 @@ class AutoLogDispatcher:
             logger.warning(f"[AutoLog] Configured channel {channel_id} in guild {guild.id} is {type(channel)}, expected TextChannel or Thread.")
             return None
 
-        me = guild.me or (guild.get_member(bot.user.id) if bot.user else None)
+        me = guild.me
         if me:
             perms = channel.permissions_for(me)
-            if not perms.send_messages:
-                logger.warning(f"[AutoLog] Bot lacks 'Send Messages' permission in guild {guild.id} channel #{channel.name} ({channel_id}).")
-                return None
-            if not perms.embed_links:
-                logger.warning(f"[AutoLog] Bot lacks 'Embed Links' permission in guild {guild.id} channel #{channel.name} ({channel_id}).")
+            if not perms.view_channel or not perms.send_messages or not perms.embed_links:
+                logger.warning(f"[AutoLog] Bot lacks permissions (view/send/embed) in guild {guild.id} channel #{channel.name} ({channel_id}). Skipping dispatch without wiping config.")
                 return None
 
         # Assemble Components V2 Card
@@ -333,7 +369,7 @@ class AutoLogDispatcher:
             thumb = embed.thumbnail.url if embed.thumbnail else (embed.author.icon_url if embed.author else None)
             foot = embed.footer.text if embed.footer else None
 
-            subtitle = f"Actor: **{embed.author.name}**" if (embed.author and embed.author.name) else None
+            subtitle = f"**{embed.author.name}**" if (embed.author and embed.author.name) else None
 
             card_container = create_v2_card_container(
                 title=embed.title,
@@ -342,7 +378,7 @@ class AutoLogDispatcher:
                 fields=fields_list,
                 footer=foot,
                 thumbnail_url=thumb,
-                accent_color=embed.color or COLOR_DEFAULT,
+                accent_color=embed.color if (embed.color and embed.color != COLOR_DEFAULT) else None,
                 include_divider=True,
             )
 
@@ -371,12 +407,16 @@ class AutoLogDispatcher:
 
         try:
             message = await channel.send(view=final_view)
-            logger.info(f"[AutoLog] Successfully logged '{event_category}:{event_type}' in guild {guild.id} (#{channel.name})")
+            logger.debug(f"[AutoLog] Successfully logged '{event_category}:{event_type}' in guild {guild.id} (#{channel.name})")
             # Increment aggregated daily stats in background
             asyncio.create_task(db.increment_autolog_count(guild.id, event_category, event_type))
             return message
+        except discord.NotFound as e:
+            logger.warning(f"[AutoLog] Guild {guild.id} ({guild.name}) configured channel {channel_id} was deleted (404 Not Found: {e}). Clearing autolog channel configuration.")
+            asyncio.create_task(cls._clear_channel_if_deleted(db, guild.id))
+            return None
         except discord.Forbidden as e:
-            logger.error(f"[AutoLog] Forbidden when sending Components V2 card to guild {guild.id} channel #{channel.name} ({channel_id}): {e}")
+            logger.warning(f"[AutoLog] Guild {guild.id} ({guild.name}) cannot send to channel {channel_id} (403 Forbidden: {e}). Skipping dispatch without wiping config.")
             return None
         except Exception as e:
             logger.error(f"[AutoLog] Error dispatching to guild {guild.id} channel {channel_id}: {e}", exc_info=True)

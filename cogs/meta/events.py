@@ -10,7 +10,6 @@ from utils.ui import (
     Secrecy,
     create_card,
     create_v2_card_view,
-    ModernWelcomeView,
     ModernV2LayoutView,
     COLOR_DEFAULT,
     EMOJI_REPLY,
@@ -423,6 +422,29 @@ def build_rich_guild_remove_view(bot: commands.Bot, guild: discord.Guild) -> Mod
     )
 
 build_rich_guild_remove_embed = build_rich_guild_remove_view
+
+class ModernWelcomeView(ModernV2LayoutView):
+    """Welcome post sent to a server's main channel when Dexel joins. Link buttons only, so nothing breaks after a
+    restart (no custom_id callbacks to re-register)."""
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
+        container.add_item(discord.ui.TextDisplay(
+            "### Hi, I'm Dexel\n"
+            f"{EMOJI_REPLYCONT} Admins: run `/dashboard` to turn modules on and manage them.\n"
+            f"{EMOJI_REPLYCONT} Give me an AI chat channel with `/ai config`.\n"
+            f"{EMOJI_REPLY} See everything I can do with `/help`."
+        ))
+        row = discord.ui.ActionRow()
+        if getattr(config, "DOCS_URL", None):
+            row.add_item(discord.ui.Button(label="Documentation", style=discord.ButtonStyle.link, url=config.DOCS_URL))
+        if config.GUILD_INVITE_LINK:
+            row.add_item(discord.ui.Button(label="Support Server", style=discord.ButtonStyle.link, url=config.GUILD_INVITE_LINK))
+        if row.children:
+            container.add_item(row)
+        self.add_item(container)
+
 
 def find_welcome_channel(guild: discord.Guild) -> Optional[discord.TextChannel]:
     """

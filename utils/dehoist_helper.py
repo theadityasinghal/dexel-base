@@ -193,3 +193,152 @@ def check_member_dehoistable(
     )
 
     return True, cleansed, None
+
+
+def scan_hoisted(
+    guild: discord.Guild,
+    config: Dict[str, Any],
+    moderator: Optional[discord.Member] = None,
+) -> Dict[str, Any]:
+    """Read-only audit of every hoisted member in ``guild`` (shared by the scan panel and the AI).
+
+    ``entries`` keeps one ``(member, cleansed_name, skip_reason)`` per hoisted member, in member order.
+    """
+    from collections import Counter
+
+    bot_member = guild.me
+    custom_chars = config.get("custom_hoist_chars", "")
+
+    hoisted_members: List[discord.Member] = []
+    entries: List[Tuple[discord.Member, Optional[str], Optional[str]]] = []
+    manageable_count = 0
+    unmanageable_reasons: Counter = Counter()
+    char_distribution: Counter = Counter()
+
+    for member in guild.members:  # cache-ok: callers ensure_chunked first
+        name = member.nick or member.name
+        first_char = get_hoist_char(name, custom_chars)
+        if not first_char:
+            continue
+
+        hoisted_members.append(member)
+        char_distribution[first_char] += 1
+
+        _is_hoisted, cleansed, skip_reason = check_member_dehoistable(
+            member=member,
+            bot_member=bot_member,
+            config=config,
+            moderator=moderator,
+        )
+        entries.append((member, cleansed, skip_reason))
+        if skip_reason:
+            unmanageable_reasons[skip_reason] += 1
+        else:
+            manageable_count += 1
+
+    return {
+        "total_members": len(guild.members),  # cache-ok: callers ensure_chunked first
+        "total_hoisted": len(hoisted_members),
+        "manageable_count": manageable_count,
+        "unmanageable_count": len(hoisted_members) - manageable_count,
+        "unmanageable_reasons": unmanageable_reasons,
+        "char_distribution": char_distribution,
+        "hoisted_members": hoisted_members,
+        "entries": entries,
+    }
+
+
+def _get_db(bot: Any) -> Any:
+    db = getattr(bot, "db_manager", None)
+    if not db and getattr(bot, "db_pool", None):
+        from utils.db import DatabaseManager
+
+        db = DatabaseManager(bot.db_pool)
+    return db
+
+
+async def dehoist_one(
+    bot: Any,
+    guild: discord.Guild,
+    member: discord.Member,
+    moderator: Any,
+    config: Dict[str, Any],
+    custom_nick: Optional[str] = None,
+    *,
+    log: bool = True,
+    moderator_hierarchy: bool = True,
+    reason: Optional[str] = None,
+) -> Tuple[bool, str, str, str]:
+    """Renames one member the way the Dehoist panel does: checks, rename, mod log and AutoLog.
+
+    The batch runner passes ``log=False`` (it writes one summary log for the whole run instead) and
+    ``moderator_hierarchy=False`` (a batch is limited by Dexel's role, not the presser's).
+    Returns ``(ok, message, old_name, new_name)``. ``new_name`` is empty when nothing was changed.
+    """
+    old_name = member.display_name
+    bot_member = guild.me
+    if not bot_member.guild_permissions.manage_nicknames:
+        return False, "Dexel doesn't have the Manage Nicknames permission in this server.", old_name, ""
+
+    _is_hoisted, auto_cleansed, skip_reason = check_member_dehoistable(
+        member=member,
+        bot_member=bot_member,
+        config=config,
+        moderator=moderator if (moderator_hierarchy and hasattr(moderator, "top_role")) else None,
+    )
+    if skip_reason:
+        return False, f"Can't dehoist {old_name}: {skip_reason}", old_name, ""
+
+    target_name = (custom_nick or auto_cleansed or cleanse_name(old_name, username=member.name))[:32]
+
+    from utils.autolog_dispatcher import AutoLogDispatcher, deduplicator
+
+    try:
+        deduplicator.mark_action(guild.id, member.id, "NICK_CHANGE")
+        await member.edit(nick=target_name, reason=reason or f"Dehoisted by {moderator} ({moderator.id})")
+    except discord.Forbidden:
+        return False, f"Discord rejected the nickname change for {old_name}. Make sure Dexel's role is above their top role.", old_name, ""
+    except Exception as err:
+        return False, f"Something went wrong while dehoisting {old_name}: {err}", old_name, ""
+
+    if not log:
+        return True, f"Renamed {old_name} to {target_name}.", old_name, target_name
+
+    db = _get_db(bot)
+    if db:
+        try:
+            await db.add_mod_log(
+                guild_id=guild.id,
+                target_id=member.id,
+                moderator_id=moderator.id,
+                action_type="DEHOIST",
+                reason=f"Manual dehoist: '{old_name}' -> '{target_name}'",
+            )
+        except Exception:
+            pass
+
+    if not config.get("log_actions", True):
+        return True, f"Renamed {old_name} to {target_name}.", old_name, target_name
+    try:
+        from utils.ui import COLOR_DEFAULT, EMOJI_REPLY, EMOJI_REPLYCONT, ModernV2LayoutView, create_v2_card_container
+
+        log_container = create_v2_card_container(
+            title="🛡️ Member Dehoisted (Manual)",
+            description=(
+                f"**Target**: {member.mention} (`{member.id}`)\n"
+                f"{EMOJI_REPLYCONT} **Old Name**: `{old_name}`\n"
+                f"{EMOJI_REPLYCONT} **New Nickname**: `{target_name}`\n"
+                f"{EMOJI_REPLY} **Moderator**: {moderator.mention} (`{moderator.id}`)"
+            ),
+            thumbnail_url=member.display_avatar.url,
+            accent_color=COLOR_DEFAULT,
+        )
+        log_view = ModernV2LayoutView()
+        log_view.add_item(log_container)
+        await AutoLogDispatcher.dispatch(bot, guild, "moderation", "automod", log_view)
+    except Exception:
+        import logging
+
+        logging.getLogger("dexel.dehoist").warning("Dehoist AutoLog dispatch failed", exc_info=True)
+
+    return True, f"Renamed {old_name} to {target_name}.", old_name, target_name

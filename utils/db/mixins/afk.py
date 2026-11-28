@@ -18,7 +18,8 @@ class AFKMixin:
     async def get_afk_user_config(self, user_id: int) -> Dict[str, Any]:
         """Fetch user-specific AFK preferences (embed title, auto-nick, notify)."""
         row = await self.pool.fetchrow(
-            "SELECT user_id, embed_title, nick_change, notify_on_clear FROM afk_user_configs WHERE user_id = $1",
+            "SELECT user_id, afk_embed_title AS embed_title, afk_nick_change AS nick_change, "
+            "afk_notify_on_clear AS notify_on_clear FROM user_settings WHERE user_id = $1",
             user_id,
         )
         if not row:
@@ -42,14 +43,14 @@ class AFKMixin:
         if not updates:
             return
 
-        set_clauses = [f"{k} = ${i+2}" for i, k in enumerate(updates.keys())]
+        set_clauses = [f"afk_{k} = ${i+2}" for i, k in enumerate(updates.keys())]
         values = list(updates.values())
 
-        cols = ["user_id"] + list(updates.keys())
+        cols = ["user_id"] + [f"afk_{k}" for k in updates]
         placeholders = [f"${i+1}" for i in range(len(cols))]
 
         query = f"""
-            INSERT INTO afk_user_configs ({', '.join(cols)}, updated_at)
+            INSERT INTO user_settings ({', '.join(cols)}, updated_at)
             VALUES ({', '.join(placeholders)}, NOW())
             ON CONFLICT (user_id)
             DO UPDATE SET {', '.join(set_clauses)}, updated_at = NOW()

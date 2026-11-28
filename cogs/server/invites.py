@@ -9,7 +9,9 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from utils.command_gate import CommandGate
 from utils.decorators import require_bot_in_guild
+from utils.permissions import check as perm_check
 from utils.image_generator import ImageGenerator, LeaderboardEntry
 from utils.rate_limiter import command_cooldown
 from utils.invite_graph import parse_graph_duration, generate_server_members_graph, generate_user_invites_graph
@@ -19,32 +21,40 @@ from utils.ui import (
     ModernV2LayoutView,
     create_card,
     create_v2_card_view,
-    create_v2_card_container,
     EMOJI_REPLY,
     EMOJI_REPLYCONT,
 )
+from utils.modules.panel import send_result
+from utils.icons import icon
+from utils.members import resolve_member
 
 logger = logging.getLogger("dexel.invites")
 
 
 # --- View User Invite Codes Popup Button & View ---
-class UserInviteGraphView(ModernV2LayoutView):
+class UserInviteGraphView(discord.ui.View):
     def __init__(self, bot: commands.Bot, guild: discord.Guild, target_user: discord.Member) -> None:
         super().__init__(timeout=600.0)
         self.bot = bot
         self.guild = guild
         self.target_user = target_user
+        self.message: Optional[discord.Message] = None
         self._build_layout()
 
     def _build_layout(self) -> None:
         self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-        row = discord.ui.ActionRow()
-        btn = discord.ui.Button(label="View Invite Codes", style=discord.ButtonStyle.secondary, emoji="🔗")
+        btn = discord.ui.Button(label="View Invite Codes", style=discord.ButtonStyle.secondary, emoji=icon("link"))
         btn.callback = self.btn_user_codes
-        row.add_item(btn)
-        container.add_item(row)
-        self.add_item(container)
+        self.add_item(btn)
+
+    async def on_timeout(self) -> None:
+        try:
+            for item in self.children:
+                item.disabled = True
+            if self.message:
+                await self.message.edit(view=self)
+        except Exception:
+            pass
 
     async def btn_user_codes(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
@@ -79,17 +89,19 @@ class UserInviteGraphView(ModernV2LayoutView):
                 active_inv = active_invites.get(code)
                 chan_str = f" in <#{active_inv.channel.id}>" if (active_inv and active_inv.channel) else ""
                 status_tag = "Active" if active_inv else "Past / Single-Use"
+                code_url = f"**`https://discord.gg/{code}`**" if code not in ("Unknown", "Single-Use") else f"**`[{code}]`**"
 
                 lines.append(
-                    f"{EMOJI_REPLYCONT} **`https://discord.gg/{code}`**{chan_str}\n"
+                    f"{EMOJI_REPLYCONT} {code_url}{chan_str}\n"
                     f"{EMOJI_REPLY} `{status_tag}` ➜ **{net:+}** net `({uses} joins, {leaves} left, {fakes} fake)`"
                 )
 
             for code, inv in active_invites.items():
                 if code not in seen_codes:
                     chan_str = f" in <#{inv.channel.id}>" if inv.channel else ""
+                    code_url = f"**`https://discord.gg/{code}`**" if code not in ("Unknown", "Single-Use") else f"**`[{code}]`**"
                     lines.append(
-                        f"{EMOJI_REPLYCONT} **`https://discord.gg/{code}`**{chan_str}\n"
+                        f"{EMOJI_REPLYCONT} {code_url}{chan_str}\n"
                         f"{EMOJI_REPLY} `Active` ➜ **+0** net `(0 joins)`"
                     )
 
@@ -98,32 +110,37 @@ class UserInviteGraphView(ModernV2LayoutView):
                 desc += f"\n\n*... and {len(lines) - 15} more codes*"
 
         view = create_v2_card_view(
-            title=f"Invite Codes — {self.target_user.display_name}",
+            title=f"Invite Codes: {self.target_user.display_name}",
             description=desc,
             thumbnail_url=self.target_user.display_avatar.url,
             footer=f"Server: {self.guild.name}",
-            accent_color=COLOR_DEFAULT,
         )
         await interaction.followup.send(view=view, ephemeral=True)
 
 
 # --- Server Active Invites Button & View ---
-class ServerInviteGraphView(ModernV2LayoutView):
+class ServerInviteGraphView(discord.ui.View):
     def __init__(self, bot: commands.Bot, guild: discord.Guild) -> None:
         super().__init__(timeout=600.0)
         self.bot = bot
         self.guild = guild
+        self.message: Optional[discord.Message] = None
         self._build_layout()
 
     def _build_layout(self) -> None:
         self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-        row = discord.ui.ActionRow()
-        btn = discord.ui.Button(label="Active Server Invites", style=discord.ButtonStyle.secondary, emoji="🔗")
+        btn = discord.ui.Button(label="Active Server Invites", style=discord.ButtonStyle.secondary, emoji=icon("link"))
         btn.callback = self.btn_server_codes
-        row.add_item(btn)
-        container.add_item(row)
-        self.add_item(container)
+        self.add_item(btn)
+
+    async def on_timeout(self) -> None:
+        try:
+            for item in self.children:
+                item.disabled = True
+            if self.message:
+                await self.message.edit(view=self)
+        except Exception:
+            pass
 
     async def btn_server_codes(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
@@ -156,10 +173,9 @@ class ServerInviteGraphView(ModernV2LayoutView):
                 desc += f"\n\n*... and {len(sorted_invs) - 12} more active links*"
 
         view = create_v2_card_view(
-            title=f"Active Server Invites — {self.guild.name}",
+            title="Active Server Invites",
             description=desc,
             footer=f"Server: {self.guild.name} • {len(invites)} total active invites",
-            accent_color=COLOR_DEFAULT,
         )
         await interaction.followup.send(view=view, ephemeral=True)
 
@@ -196,7 +212,7 @@ class TopRecruitersPaginator(ModernV2LayoutView):
 
     def build_layout(self) -> None:
         self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
+        container = discord.ui.Container()
 
         # Image Card MediaGallery
         container.add_item(
@@ -225,14 +241,14 @@ class TopRecruitersPaginator(ModernV2LayoutView):
 
         # Nav Row
         nav_row = discord.ui.ActionRow()
-        prev_btn = discord.ui.Button(label="◀", style=discord.ButtonStyle.secondary, disabled=(self.page <= 1), custom_id="inv_lb_prev")
+        prev_btn = discord.ui.Button(emoji=icon("prev"), style=discord.ButtonStyle.secondary, disabled=(self.page <= 1), custom_id="inv_lb_prev")
         prev_btn.callback = self._on_prev
         nav_row.add_item(prev_btn)
 
-        page_btn = discord.ui.Button(label=f"Page {self.page} / {self.max_page}", style=discord.ButtonStyle.secondary, disabled=True, custom_id="inv_lb_count")
+        page_btn = discord.ui.Button(label=f"Page {self.page} / {self.max_page}", emoji=icon("list"), style=discord.ButtonStyle.secondary, disabled=True, custom_id="inv_lb_count")
         nav_row.add_item(page_btn)
 
-        next_btn = discord.ui.Button(label="▶", style=discord.ButtonStyle.secondary, disabled=(self.page >= self.max_page), custom_id="inv_lb_next")
+        next_btn = discord.ui.Button(emoji=icon("forward"), style=discord.ButtonStyle.secondary, disabled=(self.page >= self.max_page), custom_id="inv_lb_next")
         next_btn.callback = self._on_next
         nav_row.add_item(next_btn)
 
@@ -260,19 +276,31 @@ class TopRecruitersPaginator(ModernV2LayoutView):
         guild = self.bot.get_guild(self.guild_id)
         guild_name = guild.name if guild else "Server"
 
-        caller_rank, _ = await db.get_user_invite_rank(self.guild_id, self.author_id)
-        caller_stats = await db.get_user_invites(self.guild_id, self.author_id)
-        caller_net = caller_stats.get("net", 0)
+        caller_rank, _ = await db.get_user_invite_rank(self.guild_id, self.author_id, since_dt=self.since_dt)
+        if self.since_dt:
+            caller_history = await db.get_user_invite_history(self.guild_id, self.author_id, since_dt=self.since_dt)
+            reg_c = len(caller_history)
+            leaves_c = sum(1 for r in caller_history if r["is_left"] and not r["is_fake"])
+            fakes_c = sum(1 for r in caller_history if r["is_fake"])
+            caller_net = reg_c - leaves_c - fakes_c
+        else:
+            caller_stats = await db.get_user_invites(self.guild_id, self.author_id)
+            caller_net = caller_stats.get("net", 0)
         caller_str = f"Your Position: #{caller_rank} • {caller_net:+} net invites" if caller_rank > 0 else "Your Position: Unranked"
 
         max_net = max(1, records[0]["net"]) if records and records[0]["net"] > 0 else 1
 
         async def fetch_avatar_and_name(uid: int) -> Tuple[Optional[bytes], str]:
-            member = guild.get_member(uid) if guild else None
+            member = None
+            if guild:
+                try:
+                    member = await asyncio.wait_for(resolve_member(guild, uid), timeout=2.0)
+                except Exception:
+                    member = None
             user = member or self.bot.get_user(uid)
             if not user:
                 try:
-                    user = await self.bot.fetch_user(uid)
+                    user = await asyncio.wait_for(self.bot.fetch_user(uid), timeout=2.0)
                 except Exception:
                     user = None
             name = user.display_name if user else f"User {uid}"
@@ -370,444 +398,9 @@ class TopRecruitersPaginator(ModernV2LayoutView):
 InviteLeaderboardView = TopRecruitersPaginator
 
 
-# --- Fake Threshold Modal ---
-class SetFakeThresholdModal(discord.ui.Modal, title="Set Fake Account Threshold"):
-    threshold_input = discord.ui.TextInput(
-        label="Minimum Account Age in Days (0 - 30)",
-        placeholder="e.g., 3",
-        default="3",
-        min_length=1,
-        max_length=2,
-        required=True,
-    )
-
-    def __init__(self, bot: commands.Bot, guild_id: int, parent_view: Any) -> None:
-        super().__init__()
-        self.bot = bot
-        self.guild_id = guild_id
-        self.parent_view = parent_view
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        try:
-            val = int(self.threshold_input.value.strip())
-            if not (0 <= val <= 30):
-                raise ValueError()
-        except ValueError:
-            await interaction.response.send_message("Please enter a valid integer between 0 and 30.", ephemeral=True)
-            return
-
-        await interaction.response.defer()
-
-        db = getattr(self.bot, "db_manager", None)
-        if db:
-            await db.update_invite_config(self.guild_id, fake_threshold_days=val)
-
-        await self.parent_view.refresh(interaction)
-
-    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
-        import logging
-        logging.getLogger("dexel.invites").error(f"Error in SetFakeThresholdModal: {error}", exc_info=error)
-        try:
-            if not interaction.response.is_done():
-                await interaction.response.send_message("An error occurred while saving threshold. Please try again.", ephemeral=True)
-            else:
-                await interaction.followup.send("An error occurred while saving threshold. Please try again.", ephemeral=True)
-        except Exception:
-            pass
-
-
-# --- Add Invite Role Modal ---
-class AddInviteRoleModal(discord.ui.Modal, title="Add Invite Milestone Tier"):
-    threshold_input = discord.ui.TextInput(
-        label="Required Net Invites",
-        placeholder="e.g., 5",
-        min_length=1,
-        max_length=4,
-        required=True,
-    )
-
-    def __init__(self, bot: commands.Bot, role: discord.Role, parent_view: Any) -> None:
-        super().__init__()
-        self.bot = bot
-        self.role = role
-        self.parent_view = parent_view
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        try:
-            val = int(self.threshold_input.value.strip())
-            if val <= 0:
-                raise ValueError()
-        except ValueError:
-            await interaction.response.send_message("Please enter a positive integer.", ephemeral=True)
-            return
-
-        await interaction.response.defer()
-
-        db = getattr(self.bot, "db_manager", None)
-        if db:
-            await db.add_invite_role(self.role.guild.id, self.role.id, val)
-
-            # Auto-sync: immediately award the role to any existing member who qualifies
-            try:
-                recruiters = await db.get_all_guild_recruiters(self.role.guild.id)
-                inv_cog = self.bot.get_cog("invites")
-                tracker = getattr(inv_cog, "tracker", None) if inv_cog else None
-                if tracker:
-                    for uid in recruiters:
-                        asyncio.create_task(tracker.evaluate_invite_roles(self.role.guild, uid, db))
-            except Exception:
-                pass
-
-        try:
-            await interaction.followup.send(
-                f"✅ Configured milestone: {self.role.mention} unlocked at **{val:,} net invites** (evaluated for existing members).",
-                ephemeral=True,
-            )
-        except Exception:
-            pass
-
-        if hasattr(self.parent_view, "refresh"):
-            await self.parent_view.refresh()
-
-    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
-        import logging
-        logging.getLogger("dexel.invites").error(f"Error in AddInviteRoleModal: {error}", exc_info=error)
-        try:
-            if not interaction.response.is_done():
-                await interaction.response.send_message("An error occurred while saving invite milestone. Please try again.", ephemeral=True)
-            else:
-                await interaction.followup.send("An error occurred while saving invite milestone. Please try again.", ephemeral=True)
-        except Exception:
-            pass
-
-
-# --- Add Invite Role View ---
-class AddInviteRoleSelectView(ModernV2LayoutView):
-    def __init__(self, bot: commands.Bot, parent_view: Any) -> None:
-        super().__init__(timeout=600.0)
-        self.bot = bot
-        self.parent_view = parent_view
-        self._build_layout()
-
-    def _build_layout(self) -> None:
-        self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-        container.add_item(discord.ui.TextDisplay("### ➕ Add Invite Milestone Tier\nSelect a role to assign to members reaching a net invite threshold."))
-        container.add_item(discord.ui.Separator(visible=True))
-
-        row = discord.ui.ActionRow()
-        role_select = discord.ui.RoleSelect(placeholder="Select a role for milestone tier...")
-        role_select.callback = self._on_role_select
-        row.add_item(role_select)
-        container.add_item(row)
-        self.add_item(container)
-
-    async def _on_role_select(self, interaction: discord.Interaction) -> None:
-        select = interaction.data.get("values", [])
-        if not select:
-            return
-        role_id = int(select[0])
-        role = interaction.guild.get_role(role_id) if interaction.guild else None
-        if not role:
-            await interaction.response.send_message("Could not resolve selected role.", ephemeral=True)
-            return
-        modal = AddInviteRoleModal(self.bot, role, self.parent_view)
-        await interaction.response.send_modal(modal)
-
-
-# --- Remove Invite Role View ---
-class RemoveInviteRoleSelectView(ModernV2LayoutView):
-    def __init__(self, bot: commands.Bot, guild: discord.Guild, parent_view: Any, roles_data: List[Any]) -> None:
-        super().__init__(timeout=600.0)
-        self.bot = bot
-        self.guild = guild
-        self.parent_view = parent_view
-        self.roles_data = roles_data
-        self._build_layout()
-
-    def _build_layout(self) -> None:
-        self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-        container.add_item(discord.ui.TextDisplay("### 🗑️ Remove Invite Role Milestone Tier\nSelect a milestone tier to remove from automatic assignment."))
-        container.add_item(discord.ui.Separator(visible=True))
-
-        options: List[discord.SelectOption] = []
-        for row in self.roles_data:
-            role_id = row["role_id"]
-            req = row["threshold"]
-            role = self.guild.get_role(role_id)
-            label = role.name if role else f"Deleted Role ({role_id})"
-            options.append(
-                discord.SelectOption(
-                    label=label[:100],
-                    value=str(role_id),
-                    description=f"Requires {req:,} net invites",
-                )
-            )
-
-        if not options:
-            options.append(discord.SelectOption(label="No invite roles configured", value="none", default=True))
-
-        row = discord.ui.ActionRow()
-        select_component = discord.ui.Select(
-            placeholder="Select an invite role tier to remove...",
-            options=options[:25],
-            disabled=(options[0].value == "none"),
-        )
-        select_component.callback = self.on_remove_select
-        row.add_item(select_component)
-        container.add_item(row)
-        self.add_item(container)
-
-    async def on_remove_select(self, interaction: discord.Interaction) -> None:
-        select = interaction.data.get("values", [])[0]
-        if select == "none":
-            return
-
-        role_id = int(select)
-        db = getattr(self.bot, "db_manager", None)
-        if db:
-            await db.remove_invite_role(self.guild.id, role_id)
-
-        role = self.guild.get_role(role_id)
-        name = role.name if role else f"ID {role_id}"
-        try:
-            await interaction.response.send_message(f"🗑️ Removed invite role milestone tier for **{name}**.", ephemeral=True)
-        except Exception:
-            pass
-
-        if hasattr(self.parent_view, "refresh"):
-            await self.parent_view.refresh()
-
-
-# --- Invite Roles Sub-Dashboard ---
-class InviteRolesDashboardView(ModernV2LayoutView):
-    def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild, parent_view: Any) -> None:
-        super().__init__(timeout=600.0)
-        self.bot = bot
-        self.author_id = author_id
-        self.guild = guild
-        self.parent_view = parent_view
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.author_id:
-            await interaction.response.send_message(
-                "❌ Only the administrator who opened this panel can interact with it.",
-                ephemeral=True,
-            )
-            return False
-        return True
-
-    async def build_layout(self) -> None:
-        self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-
-        db = getattr(self.bot, "db_manager", None)
-        roles_tiers = await db.get_invite_roles(self.guild.id) if db else []
-
-        header_text = (
-            f"### 🏆 Invite Role Milestone Tiers — {self.guild.name}\n"
-            "Members automatically receive roles upon reaching Net Invite thresholds."
-        )
-        container.add_item(discord.ui.TextDisplay(header_text))
-        container.add_item(discord.ui.Separator(visible=True))
-
-        if not roles_tiers:
-            tiers_text = "*No invite role milestone tiers configured yet.*\nClick **Add Tier** below to create one."
-        else:
-            lines = []
-            for i, row in enumerate(roles_tiers):
-                role = self.guild.get_role(row["role_id"])
-                req = row["threshold"]
-                mention = role.mention if role else f"`[Deleted Role: {row['role_id']}]`"
-                prefix = EMOJI_REPLY if i == len(roles_tiers) - 1 else EMOJI_REPLYCONT
-                lines.append(f"{prefix} **{req:,} Net Invites** ➜ {mention}")
-            tiers_text = "\n".join(lines)
-
-        container.add_item(discord.ui.TextDisplay(f"**Active Milestones**\n{tiers_text}"))
-        container.add_item(discord.ui.Separator(visible=True))
-
-        row = discord.ui.ActionRow()
-        btn_add = discord.ui.Button(label="Add Tier", style=discord.ButtonStyle.primary, emoji="➕")
-        btn_add.callback = self.btn_add_role
-        row.add_item(btn_add)
-
-        btn_rem = discord.ui.Button(label="Remove Tier", style=discord.ButtonStyle.danger, emoji="🗑️")
-        btn_rem.callback = self.btn_remove_role
-        row.add_item(btn_rem)
-
-        btn_back = discord.ui.Button(label="Back to Config", style=discord.ButtonStyle.secondary, emoji="↩️")
-        btn_back.callback = self.btn_back
-        row.add_item(btn_back)
-
-        container.add_item(row)
-        container.add_item(discord.ui.Separator(visible=True))
-        container.add_item(discord.ui.TextDisplay("-# Formula: Net Invites = Regular - Leaves - Fakes"))
-        self.add_item(container)
-
-    async def refresh(self, interaction: Optional[discord.Interaction] = None) -> None:
-        await self.build_layout()
-        if interaction:
-            try:
-                if not interaction.response.is_done():
-                    await interaction.response.defer()
-                await interaction.edit_original_response(view=self)
-                return
-            except Exception:
-                pass
-
-    async def btn_add_role(self, interaction: discord.Interaction) -> None:
-        view = AddInviteRoleSelectView(self.bot, self)
-        await interaction.response.send_message(view=view, ephemeral=True)
-
-    async def btn_remove_role(self, interaction: discord.Interaction) -> None:
-        db = getattr(self.bot, "db_manager", None)
-        roles_tiers = await db.get_invite_roles(self.guild.id) if db else []
-        view = RemoveInviteRoleSelectView(self.bot, self.guild, self, roles_tiers)
-        await interaction.response.send_message(view=view, ephemeral=True)
-
-    async def btn_back(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        await self.parent_view.refresh(interaction)
-
-
-# --- Main Invite Config Dashboard ---
-class InviteConfigDashboardView(ModernV2LayoutView):
-    def __init__(self, bot: commands.Bot, author_id: int, guild: discord.Guild) -> None:
-        super().__init__(timeout=900.0)
-        self.bot = bot
-        self.author_id = author_id
-        self.guild = guild
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.author_id:
-            await interaction.response.send_message(
-                "Only the administrator who invoked `/invites config` can interact with this control panel.",
-                ephemeral=True,
-            )
-            return False
-        return True
-
-    async def build_layout(self) -> None:
-        self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
-
-        db = getattr(self.bot, "db_manager", None)
-        config_data = await db.get_invite_config(self.guild.id) if db else {"enabled": True, "fake_threshold_days": 3, "dont_count_rejoins": True}
-        roles_data = await db.get_invite_roles(self.guild.id) if db else []
-
-        enabled = config_data.get("enabled", True)
-        fake_days = config_data.get("fake_threshold_days", 3)
-        dont_rejoins = config_data.get("dont_count_rejoins", True)
-
-        header_text = (
-            f"### ⚙️ Invite Tracking Configuration — {self.guild.name}\n"
-            "Manage server invite tracking, anti-fake criteria, rejoin rules, and role tiers."
-        )
-        if self.guild.icon:
-            container.add_item(
-                discord.ui.Section(
-                    discord.ui.TextDisplay(header_text),
-                    accessory=discord.ui.Thumbnail(self.guild.icon.url),
-                )
-            )
-        else:
-            container.add_item(discord.ui.TextDisplay(header_text))
-
-        container.add_item(discord.ui.Separator(visible=True))
-
-        role_summary = f"**{len(roles_data)}** milestone tier(s) configured" if roles_data else "*None configured*"
-
-        body_text = (
-            f"{EMOJI_REPLYCONT} **Tracking Status**: `{'ENABLED' if enabled else 'DISABLED'}`\n"
-            f"{EMOJI_REPLYCONT} **Fake Account Threshold**: `Account age < {fake_days}d`\n"
-            f"{EMOJI_REPLYCONT} **Don't Count Rejoins**: `{'ENABLED (Counts as Fake)' if dont_rejoins else 'DISABLED (Counts as Regular)'}`\n"
-            f"{EMOJI_REPLY} **Milestone Roles**: {role_summary}"
-        )
-        container.add_item(discord.ui.TextDisplay(body_text))
-        container.add_item(discord.ui.Separator(visible=True))
-
-        row0 = discord.ui.ActionRow()
-        btn_toggle = discord.ui.Button(
-            label=f"Tracking: {'ON' if enabled else 'OFF'}",
-            style=discord.ButtonStyle.success if enabled else discord.ButtonStyle.danger,
-        )
-        btn_toggle.callback = self.btn_toggle_tracking
-        row0.add_item(btn_toggle)
-
-        btn_fake = discord.ui.Button(label=f"Fake Age: {fake_days}d", style=discord.ButtonStyle.secondary, emoji="🛡️")
-        btn_fake.callback = self.btn_fake_threshold
-        row0.add_item(btn_fake)
-
-        btn_rejoins = discord.ui.Button(
-            label=f"Rejoins: {'Fake' if dont_rejoins else 'Count'}",
-            style=discord.ButtonStyle.primary if dont_rejoins else discord.ButtonStyle.secondary,
-        )
-        btn_rejoins.callback = self.btn_toggle_rejoins
-        row0.add_item(btn_rejoins)
-        container.add_item(row0)
-
-        row1 = discord.ui.ActionRow()
-        btn_roles = discord.ui.Button(label="Manage Invite Roles", style=discord.ButtonStyle.primary, emoji="🏆")
-        btn_roles.callback = self.btn_manage_roles
-        row1.add_item(btn_roles)
-
-        btn_refresh = discord.ui.Button(label="Refresh", style=discord.ButtonStyle.secondary, emoji="🔄")
-        btn_refresh.callback = self.btn_refresh_all
-        row1.add_item(btn_refresh)
-        container.add_item(row1)
-
-        container.add_item(discord.ui.Separator(visible=True))
-        container.add_item(discord.ui.TextDisplay("-# Formula: Net Invites = Regular - Leaves - Fakes"))
-        self.add_item(container)
-
-    async def refresh(self, interaction: Optional[discord.Interaction] = None) -> None:
-        await self.build_layout()
-        if interaction:
-            try:
-                if not interaction.response.is_done():
-                    await interaction.response.defer()
-                await interaction.edit_original_response(view=self)
-                return
-            except Exception:
-                pass
-
-    async def btn_toggle_tracking(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        db = getattr(self.bot, "db_manager", None)
-        if db:
-            cfg = await db.get_invite_config(self.guild.id)
-            new_state = not cfg.get("enabled", True)
-            await db.update_invite_config(self.guild.id, enabled=new_state)
-        await self.refresh(interaction)
-
-    async def btn_fake_threshold(self, interaction: discord.Interaction) -> None:
-        modal = SetFakeThresholdModal(self.bot, self.guild.id, self)
-        await interaction.response.send_modal(modal)
-
-    async def btn_toggle_rejoins(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        db = getattr(self.bot, "db_manager", None)
-        if db:
-            cfg = await db.get_invite_config(self.guild.id)
-            new_rejoins = not cfg.get("dont_count_rejoins", True)
-            await db.update_invite_config(self.guild.id, dont_count_rejoins=new_rejoins)
-        await self.refresh(interaction)
-
-    async def btn_manage_roles(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        roles_view = InviteRolesDashboardView(self.bot, self.author_id, self.guild, self)
-        await roles_view.build_layout()
-        await interaction.edit_original_response(view=roles_view)
-
-    async def btn_refresh_all(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        await self.refresh(interaction)
-
-
 # --- Invites Cog ---
-@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
-@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.allowed_installs(guilds=True, users=True)
 class Invites(commands.GroupCog, name="invites", description="Enterprise Invite Tracking & Visual Analytics"):
     """Modular Invite Tracking, Analytics Graphs, and Milestone Roles Cog."""
 
@@ -821,9 +414,21 @@ class Invites(commands.GroupCog, name="invites", description="Enterprise Invite 
         self.snapshot_task.cancel()
         self.hourly_invite_role_audit_task.cancel()
 
+    def invalidate_config_cache(self, guild_id: int) -> None:
+        """Drop the guild's cached invite uses, then load them again in the background.
+
+        Reloading right away keeps the next join credited (a cold cache records it as unknown).
+        """
+        if hasattr(self, "tracker") and self.tracker:
+            self.tracker.invalidate_config_cache(guild_id)
+            guild = self.bot.get_guild(guild_id)
+            if guild is not None:
+                try:
+                    asyncio.get_running_loop().create_task(self.tracker.update_guild_cache(guild))
+                except RuntimeError:
+                    pass
+
     async def _get_db(self) -> Any:
-        if hasattr(self.bot, "get_db"):
-            return await self.bot.get_db()
         return getattr(self.bot, "db_manager", None)
 
     # --- Listeners ---
@@ -831,6 +436,9 @@ class Invites(commands.GroupCog, name="invites", description="Enterprise Invite 
     async def on_ready(self) -> None:
         db = await self._get_db()
         for guild in self.bot.guilds:
+            if getattr(self.bot, "guild_registry", None):
+                if not await self.bot.guild_registry.is_config_active(guild.id, "invites"):
+                    continue
             await self.tracker.update_guild_cache(guild)
             if db:
                 try:
@@ -840,6 +448,9 @@ class Invites(commands.GroupCog, name="invites", description="Enterprise Invite 
 
     @commands.Cog.listener()
     async def on_guild_join(self, guild: discord.Guild) -> None:
+        if getattr(self.bot, "guild_registry", None):
+            if not await self.bot.guild_registry.is_config_active(guild.id, "invites"):
+                return
         await self.tracker.update_guild_cache(guild)
         db = await self._get_db()
         if db:
@@ -851,15 +462,24 @@ class Invites(commands.GroupCog, name="invites", description="Enterprise Invite 
     @commands.Cog.listener()
     async def on_invite_create(self, invite: discord.Invite) -> None:
         if invite.guild and isinstance(invite.guild, discord.Guild):
+            if getattr(self.bot, "guild_registry", None):
+                if not await self.bot.guild_registry.is_config_active(invite.guild.id, "invites"):
+                    return
             await self.tracker.update_guild_cache(invite.guild)
 
     @commands.Cog.listener()
     async def on_invite_delete(self, invite: discord.Invite) -> None:
         if invite.guild and isinstance(invite.guild, discord.Guild):
+            if getattr(self.bot, "guild_registry", None):
+                if not await self.bot.guild_registry.is_config_active(invite.guild.id, "invites"):
+                    return
             await self.tracker.update_guild_cache(invite.guild)
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member) -> None:
+        if getattr(self.bot, "guild_registry", None):
+            if not await self.bot.guild_registry.is_config_active(member.guild.id, "invites"):
+                return
         db = await self._get_db()
         if not db:
             return
@@ -867,6 +487,9 @@ class Invites(commands.GroupCog, name="invites", description="Enterprise Invite 
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member) -> None:
+        if getattr(self.bot, "guild_registry", None):
+            if not await self.bot.guild_registry.is_config_active(member.guild.id, "invites"):
+                return
         db = await self._get_db()
         if not db:
             return
@@ -880,9 +503,13 @@ class Invites(commands.GroupCog, name="invites", description="Enterprise Invite 
             return
         for guild in self.bot.guilds:
             try:
+                if getattr(self.bot, "guild_registry", None):
+                    if not await self.bot.guild_registry.is_config_active(guild.id, "invites"):
+                        continue
                 await db.record_guild_member_count(guild.id, guild.member_count)
             except Exception:
                 pass
+        # Retention is the governance sweep's job (utils/db/governance.py), not this loop's.
 
     @snapshot_task.before_loop
     async def before_snapshot_task(self) -> None:
@@ -896,14 +523,18 @@ class Invites(commands.GroupCog, name="invites", description="Enterprise Invite 
             return
         for guild in self.bot.guilds:
             try:
+                if getattr(self.bot, "guild_registry", None):
+                    if not await self.bot.guild_registry.is_config_active(guild.id, "invites"):
+                        continue
                 roles_tiers = await db.get_invite_roles(guild.id)
                 if not roles_tiers:
                     continue
-                recruiters = await db.get_all_guild_recruiters(guild.id)
-                for uid in recruiters:
-                    await self.tracker.evaluate_invite_roles(guild, uid, db)
+                recruiter_stats = await db.get_all_recruiter_stats(guild.id)
+                for uid, net in recruiter_stats.items():
+                    await self.tracker.evaluate_invite_roles(guild, uid, db, precomputed_roles_tiers=roles_tiers, precomputed_net=net)
             except Exception as e:
                 logger.debug(f"Invite role audit error in {guild.id}: {e}")
+            await asyncio.sleep(0.075)
 
     @hourly_invite_role_audit_task.before_loop
     async def before_hourly_invite_role_audit_task(self) -> None:
@@ -946,7 +577,7 @@ class Invites(commands.GroupCog, name="invites", description="Enterprise Invite 
             analytics = await db.get_guild_invite_analytics(guild.id, since_dt=since_dt)
             view = ServerInviteGraphView(self.bot, guild)
             embed = create_card(
-                title=f"Server Member Growth — {guild.name}",
+                title="Server Member Growth",
                 fields=[
                     ("Current Members", f"**{guild.member_count:,}**", True),
                     ("New Joins", f"**+{analytics['total_joins']:,}**", True),
@@ -959,7 +590,9 @@ class Invites(commands.GroupCog, name="invites", description="Enterprise Invite 
                 image_url="attachment://server_members.png",
                 color=COLOR_DEFAULT,
             )
-            await interaction.followup.send(file=file, embed=embed, view=view)
+            msg = await interaction.followup.send(file=file, embed=embed, view=view)
+            if hasattr(view, "message"):
+                view.message = msg
             return
 
         # CASE 2: User specified -> User Invite Breakdown Graph
@@ -979,7 +612,7 @@ class Invites(commands.GroupCog, name="invites", description="Enterprise Invite 
 
         view = UserInviteGraphView(self.bot, guild, target)
         embed = create_card(
-            title=f"Recruiter Stats — {target.display_name}",
+            title=f"Recruiter Stats: {target.display_name}",
             thumbnail_url=target.display_avatar.url,
             fields=[
                 ("Net Invites", f"**{net:+}**", True),
@@ -992,7 +625,9 @@ class Invites(commands.GroupCog, name="invites", description="Enterprise Invite 
             image_url="attachment://user_invites.png",
             color=COLOR_DEFAULT,
         )
-        await interaction.followup.send(file=file, embed=embed, view=view)
+        msg = await interaction.followup.send(file=file, embed=embed, view=view)
+        if hasattr(view, "message"):
+            view.message = msg
 
     @app_commands.command(name="leaderboard", description="View server top recruiters leaderboard with optional time filtering")
     @command_cooldown(1, 3.0)
@@ -1031,33 +666,24 @@ class Invites(commands.GroupCog, name="invites", description="Enterprise Invite 
         file = discord.File(buf, filename="invite_leaderboard.png")
         await interaction.followup.send(file=file, view=paginator)
 
-    @app_commands.command(name="config", description="Configure invite tracking, anti-fake criteria, and milestone role tiers")
+    @app_commands.command(name="setup", description="Set up invite tracking, fake account rules and milestone roles")
     @command_cooldown(1, 3.0)
     @require_bot_in_guild()
-    async def config(self, interaction: discord.Interaction) -> None:
+    async def invites_setup_cmd(self, interaction: discord.Interaction) -> None:
+        """Open the invites setup panel (public; results are sent ephemerally)."""
         guild = interaction.guild
-        if not guild:
-            await interaction.response.send_message("This command must be run inside a server.", ephemeral=True)
+        if not guild or not isinstance(interaction.user, discord.Member):
+            await send_result(interaction, "Run this in a server.", ok=False)
             return
-
-        # Permission check
-        if isinstance(interaction.user, discord.Member) and not interaction.user.guild_permissions.manage_guild:
-            view = create_v2_card_view(
-                title="Missing Permissions",
-                description="You need **Manage Server** permission to configure invite tracking.",
-                accent_color=COLOR_DEFAULT,
-            )
-            await interaction.response.send_message(view=view, ephemeral=True)
+        if not perm_check(interaction.user, "invites", "commands", "invites setup")[0]:
+            await send_result(interaction, "You need **Manage Server** to set up invite tracking.", ok=False)
             return
-
-        db = await self._get_db()
-        if not db:
-            await interaction.response.send_message("Database service currently unavailable.", ephemeral=True)
+        if not await self._get_db():
+            await send_result(interaction, "The database is unavailable right now. Try again in a moment.", ok=False)
             return
+        from cogs.server.invites_ui import InvitesSetupPanel
 
-        dashboard = InviteConfigDashboardView(self.bot, interaction.user.id, guild)
-        await dashboard.build_layout()
-        await interaction.response.send_message(view=dashboard)
+        await InvitesSetupPanel.open(interaction, self.bot)
 
 
 async def setup(bot: commands.Bot) -> None:

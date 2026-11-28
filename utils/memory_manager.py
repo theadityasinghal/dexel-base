@@ -1,5 +1,8 @@
+import logging
 from typing import List, Any
 from utils.db import DatabaseManager
+
+logger = logging.getLogger("dexel.memory")
 
 MEMORY_SYSTEM_PROMPT = """You are a memory manager. You will be given a user's existing memory document and their recent conversation messages.
 
@@ -30,6 +33,31 @@ Use [unknown] if no date is known.
 Return only the updated memory document. No commentary, no explanation, no preamble. Do not use the word "unkwown"."""
 
 
+async def _memory_opted_out(db: Any, user_id: int) -> bool:
+    """True when the user turned off long-term memory in their privacy settings."""
+    try:
+        if hasattr(db, "get_user_privacy_settings"):
+            return bool((await db.get_user_privacy_settings(user_id)).get("memory_storage_opt_out"))
+    except Exception:
+        pass
+    return False
+
+
+def _clean_memory_output(text: str) -> str:
+    """Strip markdown fences and treat "no memories" replies as an empty document."""
+    new_memory = text.strip()
+    if new_memory.startswith("```markdown"):
+        new_memory = new_memory[len("```markdown"):].strip()
+    elif new_memory.startswith("```"):
+        new_memory = new_memory[3:].strip()
+    if new_memory.endswith("```"):
+        new_memory = new_memory[:-3].strip()
+    if new_memory.lower() in {"no existing memories.", "no long-term memories recorded yet.",
+                              "no memories recorded yet.", "none", "empty"}:
+        return ""
+    return new_memory
+
+
 async def update_memory(
     llm_instance: Any,
     db: Any,
@@ -38,6 +66,8 @@ async def update_memory(
     current_memory: str,
 ) -> str:
     """Extract new user memories using LLM and save to database."""
+    if await _memory_opted_out(db, user_id):
+        return current_memory
     existing = current_memory or "No existing memories."
     conversation = "\n".join(pending_messages)
 
@@ -48,12 +78,12 @@ async def update_memory(
     )
 
     try:
-        res, tokens = await llm_instance.askllm(prompt, include_safety_prompt=False)
+        res, tokens = await llm_instance.askllm(prompt, include_safety_prompt=False, max_output_tokens=3000)
         result = res
         if tokens > 0 and db and hasattr(db, "add_token_usage"):
             await db.add_token_usage(user_id, tokens)
     except Exception as e:
-        print(f"[MemoryManager] Update failed for user {user_id}: {e}")
+        logger.warning(f"[MemoryManager] Update failed for user {user_id}: {e}")
         return current_memory
 
     if isinstance(result, str) and result.strip():
@@ -71,4 +101,35 @@ async def update_memory(
             )
         return new_memory
 
+    return current_memory
+
+
+async def prompt_update_memory(
+    llm_instance: Any,
+    db: Any,
+    user_id: int,
+    user_prompt: str,
+    current_memory: str,
+) -> str:
+    """Rewrite the user's memory document following their own instruction ("forget my old job", "remember X")."""
+    if await _memory_opted_out(db, user_id):
+        return current_memory
+    existing = current_memory.strip() if current_memory else "No existing memories."
+    prompt = (
+        f"{MEMORY_SYSTEM_PROMPT}\n\n"
+        f"## Existing memories:\n{existing}\n\n"
+        f"## User's Memory Update Request:\n{user_prompt.strip()}"
+    )
+    try:
+        result, tokens = await llm_instance.askllm(prompt, include_safety_prompt=False, max_output_tokens=3000)
+        if tokens > 0 and db and hasattr(db, "add_token_usage"):
+            await db.add_token_usage(user_id, tokens)
+    except Exception as e:
+        logger.warning(f"[MemoryManager] Prompt memory update failed for user {user_id}: {e}")
+        return current_memory
+    if isinstance(result, str) and result.strip():
+        new_memory = _clean_memory_output(result)
+        if hasattr(db, "set_user_memory"):
+            await db.set_user_memory(user_id, new_memory)
+        return new_memory
     return current_memory

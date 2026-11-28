@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 import aiohttp
+import discord
 from discord import app_commands
 
 logger = logging.getLogger("dexel.translator")
@@ -381,3 +382,110 @@ class GoogleTranslator:
             success=False,
             error="Translation service temporarily unavailable. Please try again shortly.",
         )
+
+
+def extract_message_text(message: Any) -> str:
+    """
+    Extracts all readable human text from a Discord message or message snapshot.
+    Supports standard content, embeds (author, title, description, fields, footer),
+    Components V2 (Containers, TextDisplays, SectionComponents, LabelComponents, Buttons, Select menus),
+    polls, and forwarded message snapshots.
+    """
+    if not message:
+        return ""
+
+    parts: List[str] = []
+
+    # 1. Standard text content
+    content = getattr(message, "content", "")
+    if content and str(content).strip():
+        parts.append(str(content).strip())
+
+    # 2. Classic & Rich Embeds
+    embeds = getattr(message, "embeds", []) or []
+    for embed in embeds:
+        embed_parts: List[str] = []
+        author = getattr(embed, "author", None)
+        if author and getattr(author, "name", None):
+            embed_parts.append(f"[{author.name}]")
+        if getattr(embed, "title", None):
+            embed_parts.append(f"**{embed.title}**")
+        if getattr(embed, "description", None):
+            embed_parts.append(str(embed.description))
+        for field in getattr(embed, "fields", []) or []:
+            f_name = getattr(field, "name", "").strip()
+            f_val = getattr(field, "value", "").strip()
+            if f_name and f_val:
+                embed_parts.append(f"**{f_name}**\n{f_val}")
+            elif f_name or f_val:
+                embed_parts.append(f_name or f_val)
+        footer = getattr(embed, "footer", None)
+        if footer and getattr(footer, "text", None):
+            embed_parts.append(f"-# {footer.text}")
+        if embed_parts:
+            parts.append("\n".join(embed_parts))
+
+    # 3. Components V2 & Legacy Components
+    def extract_from_components(components: Any) -> List[str]:
+        c_lines: List[str] = []
+        for c in components:
+            # TextDisplay (has .content)
+            if hasattr(c, "content") and c.content:
+                c_lines.append(str(c.content).strip())
+            # LabelComponent / Button (has .label)
+            if hasattr(c, "label") and c.label:
+                c_lines.append(str(c.label).strip())
+            # LabelComponent (has .description)
+            if hasattr(c, "description") and c.description:
+                c_lines.append(str(c.description).strip())
+            # SelectMenu (has .placeholder)
+            if hasattr(c, "placeholder") and c.placeholder:
+                c_lines.append(str(c.placeholder).strip())
+            # SelectMenu options
+            if hasattr(c, "options") and c.options:
+                for opt in c.options:
+                    lbl = getattr(opt, "label", "")
+                    desc = getattr(opt, "description", "")
+                    if lbl:
+                        c_lines.append(str(lbl).strip())
+                    if desc:
+                        c_lines.append(str(desc).strip())
+            # Recursive traversal for Container, ActionRow, SectionComponent
+            if hasattr(c, "children") and c.children:
+                c_lines.extend(extract_from_components(c.children))
+            if hasattr(c, "accessory") and c.accessory:
+                c_lines.extend(extract_from_components([c.accessory]))
+            if hasattr(c, "component") and c.component:
+                c_lines.extend(extract_from_components([c.component]))
+        return c_lines
+
+    components = getattr(message, "components", []) or []
+    comp_lines = extract_from_components(components)
+    if comp_lines:
+        parts.append("\n".join(comp_lines))
+
+    # 4. Polls
+    poll = getattr(message, "poll", None)
+    if poll:
+        poll_parts: List[str] = []
+        question = getattr(poll, "question", None)
+        q_text = getattr(question, "text", str(question)) if question else ""
+        if q_text:
+            poll_parts.append(f"[Poll] {q_text}")
+        answers = getattr(poll, "answers", []) or []
+        for ans in answers:
+            ans_text = getattr(ans, "text", "") or getattr(getattr(ans, "media", None), "text", "")
+            if ans_text:
+                poll_parts.append(f"• {ans_text}")
+        if poll_parts:
+            parts.append("\n".join(poll_parts))
+
+    # 5. Snapshots (Forwarded Messages)
+    snapshots = getattr(message, "message_snapshots", []) or []
+    for snap in snapshots:
+        snap_text = extract_message_text(snap)
+        if snap_text:
+            parts.append(f"[Forwarded Message]\n{snap_text}")
+
+    return "\n\n".join(p for p in parts if p.strip()).strip()
+

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone, timedelta
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 import zoneinfo
 import asyncpg
 
@@ -26,9 +26,15 @@ from utils.ui import (
     ModernV2LayoutView,
     create_v2_card_view,
     create_v2_card_container,
+    format_card_header,
 )
 
 logger = logging.getLogger("dexel.reminders")
+
+REMINDER_CATEGORIES: Tuple[str, ...] = ("general", "work", "study", "health", "gaming", "personal")
+MAX_REMINDER_LEN = 1000
+REMINDER_LIMIT = hyperparams.REMINDERS_MAX_PER_USER
+REMINDER_LIMIT_TEXT = f"All {REMINDER_LIMIT} active reminders are in use. Cancel or finish some with /remind list."
 
 
 # --- VIEW: REMINDER ALERT ACTIONS (SNOOZE / DISMISS) ---
@@ -43,6 +49,7 @@ class ReminderAlertView(ModernV2LayoutView):
         category: str = "general",
         message_text: str = "",
         original_ts: int = 0,
+        guild_id: Optional[int] = None,
     ):
         super().__init__(timeout=86400)
         self.bot = bot
@@ -51,16 +58,28 @@ class ReminderAlertView(ModernV2LayoutView):
         self.category = category
         self.message_text = message_text
         self.original_ts = original_ts
+        self.guild_id = guild_id
         self._build_layout()
 
     def _build_layout(self, status_msg: Optional[str] = None) -> None:
         self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
+        container = discord.ui.Container()
 
-        container.add_item(discord.ui.TextDisplay("## ⏰ Reminder Alert"))
+        container.add_item(discord.ui.TextDisplay(format_card_header("Reminder Alert")))
+
+        msg_display = self.message_text
+        if self.guild_id:
+            try:
+                from utils.censor import get_cached_censor_mode, censor_text
+                c_mode = get_cached_censor_mode(self.guild_id)
+                if c_mode != "off":
+                    msg_display = censor_text(msg_display, mode=c_mode)
+            except Exception:
+                pass
+
         body = (
             f"**Category**: `[{self.category.upper()}]`\n"
-            f"**Message**: {self.message_text}\n\n"
+            f"**Message**: {msg_display}\n\n"
             f"{EMOJI_REPLY} **Scheduled For**: <t:{self.original_ts}:F> (<t:{self.original_ts}:R>)"
         )
         container.add_item(discord.ui.TextDisplay(body))
@@ -181,7 +200,7 @@ class ReminderListView(ModernV2LayoutView):
 
     def _build_layout(self) -> None:
         self.clear_items()
-        container = discord.ui.Container(accent_color=COLOR_DEFAULT)
+        container = discord.ui.Container()
 
         filter_label = "Active Reminders"
         if self.status_filter == "completed":
@@ -191,7 +210,7 @@ class ReminderListView(ModernV2LayoutView):
         elif self.status_filter is None:
             filter_label = "All Reminders"
 
-        container.add_item(discord.ui.TextDisplay("## Reminder Dashboard"))
+        container.add_item(discord.ui.TextDisplay(format_card_header("Reminder Dashboard")))
         container.add_item(
             discord.ui.TextDisplay(
                 f"**User**: `{self.user_name}` • **Timezone**: `{self.user_tz}`\n"
@@ -323,13 +342,17 @@ class ReminderListView(ModernV2LayoutView):
             return
 
         reminder_id = int(val)
-        success = await db.delete_reminder(reminder_id, user_id=self.user_id)
+        cog = self.bot.get_cog("Reminders")
+        if cog is None:
+            await interaction.followup.send("Reminders aren't loaded right now. Try again in a moment.", ephemeral=True)
+            return
+        success, msg = await cog.cancel_for(self.user_id, reminder_id)
         if success:
             await self.load_data()
             await interaction.edit_original_response(view=self)
-            await interaction.followup.send(f"**[CANCELED]** Reminder `#{reminder_id}` has been canceled.", ephemeral=True)
+            await interaction.followup.send(f"**[CANCELED]** {msg}", ephemeral=True)
         else:
-            await interaction.followup.send("Unable to cancel reminder or reminder not found.", ephemeral=True)
+            await interaction.followup.send(f"**[ERROR]** {msg}", ephemeral=True)
 
     async def _on_prev(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
@@ -365,11 +388,102 @@ class Reminders(commands.Cog):
     def cog_unload(self) -> None:
         self.reminder_check_loop.cancel()
 
+    def _get_db(self) -> Optional[DatabaseManager]:
+        db = getattr(self.bot, "db_manager", None)
+        if not db and getattr(self.bot, "db_pool", None):
+            db = DatabaseManager(self.bot.db_pool)
+        return db
+
+    # --- SERVICES (shared by the slash commands and the list view) ---
+    async def create_for(
+        self,
+        user: Any,
+        guild: Optional[discord.Guild],
+        channel: Optional[Any],
+        time_str: str,
+        message: str,
+        category: str = "general",
+        *,
+        dry_run: bool = False,
+    ) -> Tuple[bool, str, Optional[int]]:
+        """Validate and schedule a reminder for ``user``. Returns (ok, message, reminder_id).
+
+        ``dry_run`` runs every check without saving (the AI uses it before staging).
+        """
+        db = self._get_db()
+        if not db:
+            return False, "Database service unavailable.", None
+
+        clean_message = (message or "").strip()
+        if not clean_message:
+            return False, "Reminder message cannot be empty.", None
+        if len(clean_message) > MAX_REMINDER_LEN:
+            return False, f"Reminder message cannot be longer than {MAX_REMINDER_LEN:,} characters.", None
+        cat_val = (category or "general").strip().lower()
+        if cat_val not in REMINDER_CATEGORIES:
+            return False, f"Category must be one of: {', '.join(REMINDER_CATEGORIES)}.", None
+
+        # A target channel must be in this server and somewhere the user can post themselves.
+        if channel is not None:
+            ch_guild = getattr(channel, "guild", None)
+            if guild is None or ch_guild is None or ch_guild.id != guild.id:
+                return False, "Pick a channel in this server, or leave it empty to get a DM.", None
+            member = user if getattr(user, "guild", None) is not None and user.guild.id == guild.id else guild.get_member(user.id)  # cache-ok: command author
+            try:
+                perms = channel.permissions_for(member) if member is not None else None
+            except Exception:
+                perms = None
+            if perms is None or not (perms.view_channel and perms.send_messages):
+                return False, f"You can't send messages in #{getattr(channel, 'name', 'that channel')}, so the reminder can't go there.", None
+
+        active_count = await db.get_active_reminder_count(user.id)
+        if active_count >= REMINDER_LIMIT:
+            return False, REMINDER_LIMIT_TEXT, None
+
+        user_tz_name = await db.get_user_timezone(user.id)
+        parsed_target_utc = parse_time_input(time_str or "", tz_name=user_tz_name)
+        if not parsed_target_utc:
+            return False, (
+                f"Couldn't understand the time '{(time_str or '')[:50]}'. Try 10m, 2h30m, 1d, 18:00, 3:30pm, "
+                f"tomorrow 9am or 2026-08-25 15:30. Your timezone is {user_tz_name} (change it with /settings)."
+            ), None
+        if parsed_target_utc <= datetime.now(timezone.utc):
+            return False, "The reminder time must be in the future.", None
+        if dry_run:
+            return True, "OK", None
+
+        reminder_id = await db.create_reminder(
+            user_id=user.id,
+            guild_id=guild.id if guild is not None else None,
+            channel_id=channel.id if channel is not None else None,
+            message=clean_message,
+            ends_at=parsed_target_utc,
+            recurrence=None,
+            category=cat_val,
+        )
+        ts = int(parsed_target_utc.timestamp())
+        target = f"#{channel.name}" if channel is not None else "your DMs"
+        return True, f"Reminder #{reminder_id} set for <t:{ts}:F> (<t:{ts}:R>) in {target}.", reminder_id
+
+    async def cancel_for(self, user_id: int, reminder_id: int) -> Tuple[bool, str]:
+        """Cancel one of ``user_id``'s active reminders."""
+        db = self._get_db()
+        if not db:
+            return False, "Database service unavailable."
+        rec = await db.get_reminder(int(reminder_id))
+        if not rec or int(rec["user_id"]) != int(user_id):
+            return False, f"Could not find a reminder with ID #{reminder_id} belonging to you."
+        if rec["status"] != "active":
+            return False, f"Reminder #{reminder_id} is already {rec['status']}."
+        if not await db.delete_reminder(int(reminder_id), user_id=int(user_id)):
+            return False, f"Could not cancel reminder #{reminder_id}."
+        return True, f"Reminder #{reminder_id} has been canceled."
+
     # --- AUTOCOMPLETES ---
     async def active_reminder_autocomplete(self, interaction: discord.Interaction, current: str) -> List[app_commands.Choice[int]]:
         db: DatabaseManager = getattr(self.bot, "db_manager", None)
-        if not db and getattr(self.bot, "supabase_db", None):
-            db = DatabaseManager(self.bot.supabase_db)
+        if not db and getattr(self.bot, "db_pool", None):
+            db = DatabaseManager(self.bot.db_pool)
         if not db:
             return []
 
@@ -402,14 +516,7 @@ class Reminders(commands.Cog):
         category="Category context for organizing your reminders",
     )
     @app_commands.choices(
-        category=[
-            app_commands.Choice(name="General", value="general"),
-            app_commands.Choice(name="Work", value="work"),
-            app_commands.Choice(name="Study", value="study"),
-            app_commands.Choice(name="Health", value="health"),
-            app_commands.Choice(name="Gaming", value="gaming"),
-            app_commands.Choice(name="Personal", value="personal"),
-        ],
+        category=[app_commands.Choice(name=c.title(), value=c) for c in REMINDER_CATEGORIES],
     )
     async def remind_create(
         self,
@@ -426,66 +533,21 @@ class Reminders(commands.Cog):
             await interaction.followup.send("Database service unavailable.", ephemeral=True)
             return
 
-        clean_message = message.strip()
-        if not clean_message:
-            await interaction.followup.send("**[ERROR]** Reminder message cannot be empty.", ephemeral=True)
-            return
-        if len(clean_message) > 1000:
-            await interaction.followup.send("**[ERROR]** Reminder message cannot exceed 1,000 characters.", ephemeral=True)
-            return
-
-        # Check user active limit
-        limit = hyperparams.REMINDERS_MAX_PER_USER
-        active_count = await db.get_active_reminder_count(interaction.user.id)
-
-        if active_count >= limit:
-            await interaction.followup.send(
-                f"**[LIMIT REACHED]** You have reached the active reminder limit (**{active_count}/{limit}** active).\n"
-                "Please cancel or complete existing reminders with `/remind list`.",
-                ephemeral=True,
-            )
-            return
-
-        # Fetch user's timezone for parsing
-        user_tz_name = await db.get_user_timezone(interaction.user.id)
-        parsed_target_utc = parse_time_input(time, tz_name=user_tz_name)
-
-        if not parsed_target_utc:
-            await interaction.followup.send(
-                f"**[TIME PARSE ERROR]** Could not interpret `{time}`.\n\n"
-                "**Supported Formats:**\n"
-                "• **Relative**: `10m`, `2h`, `1h30m`, `1d`, `3d 4h`, `1w`\n"
-                "• **Clock Times**: `18:00`, `3:30pm`, `09:00` (schedules today or tomorrow)\n"
-                "• **Tomorrow**: `tomorrow 18:00`, `tomorrow 3pm`\n"
-                "• **Specific Dates**: `YYYY-MM-DD HH:MM` (e.g. `2026-08-25 15:30`)\n\n"
-                f"*(Your configured timezone: `{user_tz_name}`. Change with `/settings`)*",
-                ephemeral=True,
-            )
-            return
-
-        now_utc = datetime.now(timezone.utc)
-        if parsed_target_utc <= now_utc:
-            await interaction.followup.send(
-                "**[INVALID TIME]** The scheduled time must be strictly in the future.",
-                ephemeral=True,
-            )
-            return
-
         cat_val = category.value if category else "general"
-        target_channel_id = channel.id if channel else None
-        guild_id = interaction.guild_id if interaction.guild else None
-
-        reminder_id = await db.create_reminder(
-            user_id=interaction.user.id,
-            guild_id=guild_id,
-            channel_id=target_channel_id,
-            message=clean_message,
-            ends_at=parsed_target_utc,
-            recurrence=None,
-            category=cat_val,
+        ok, msg, reminder_id = await self.create_for(
+            interaction.user, interaction.guild, channel, time, message, cat_val
         )
+        if not ok or reminder_id is None:
+            await interaction.followup.send(f"**[ERROR]** {msg}", ephemeral=True)
+            return
 
-        ts = int(parsed_target_utc.timestamp())
+        rec = await db.get_reminder(reminder_id)
+        ends_at = rec["ends_at"] if rec else datetime.now(timezone.utc)
+        if ends_at.tzinfo is None:
+            ends_at = ends_at.replace(tzinfo=timezone.utc)
+        clean_message = rec["message"] if rec else message.strip()
+        user_tz_name = await db.get_user_timezone(interaction.user.id)
+        ts = int(ends_at.timestamp())
         target_str = channel.mention if channel else "Direct Message (DM)"
 
         fields = [
@@ -495,7 +557,7 @@ class Reminders(commands.Cog):
             ("Timezone Used", f"`{user_tz_name}`", True),
         ]
         view = create_v2_card_view(
-            title=f"Reminder Created — ID #{reminder_id}",
+            title=f"Reminder Created (#{reminder_id})",
             description=f"**Message**: {clean_message}",
             fields=fields,
             footer="Manage all reminders with /remind list",
@@ -537,7 +599,7 @@ class Reminders(commands.Cog):
             await interaction.followup.send("Database service unavailable.", ephemeral=True)
             return
 
-        success = await db.delete_reminder(reminder, user_id=interaction.user.id)
+        success, msg = await self.cancel_for(interaction.user.id, reminder)
         if success:
             view = create_v2_card_view(
                 title="Reminder Canceled",
@@ -546,13 +608,10 @@ class Reminders(commands.Cog):
             )
             await interaction.followup.send(view=view)
         else:
-            await interaction.followup.send(
-                f"**[ERROR]** Could not find an active reminder with ID `#{reminder}` belonging to you.",
-                ephemeral=True,
-            )
+            await interaction.followup.send(f"**[ERROR]** {msg}", ephemeral=True)
 
     # --- BACKGROUND LOOP: CHECK DUE REMINDERS ---
-    @tasks.loop(seconds=hyperparams.REMINDER_LOOP_SECONDS)
+    @tasks.loop(seconds=10)
     async def reminder_check_loop(self) -> None:
         """Background worker that executes due reminders with a robust fallback delivery pipeline."""
         db: DatabaseManager = getattr(self.bot, "db_manager", None)
@@ -591,6 +650,14 @@ class Reminders(commands.Cog):
                         try:
                             target_channel = self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
                             if isinstance(target_channel, discord.abc.Messageable):
+                                ch_guild = getattr(target_channel, "guild", None)
+                                ch_guild_id = ch_guild.id if ch_guild else None
+                                if ch_guild_id:
+                                    try:
+                                        from utils.censor import resolve_censor_mode
+                                        await resolve_censor_mode(self.bot, ch_guild_id)
+                                    except Exception:
+                                        pass
                                 alert_view = ReminderAlertView(
                                     bot=self.bot,
                                     reminder_id=r_id,
@@ -598,10 +665,12 @@ class Reminders(commands.Cog):
                                     category=category,
                                     message_text=message_text,
                                     original_ts=original_ts,
+                                    guild_id=ch_guild_id,
                                 )
+                                await target_channel.send(view=alert_view)
                                 await target_channel.send(
-                                    content=f"<@{user_id}>",
-                                    view=alert_view,
+                                    f"<@{user_id}>",
+                                    allowed_mentions=discord.AllowedMentions(users=True),
                                 )
                         except Exception as ch_err:
                             logger.debug(f"Channel delivery failed for reminder #{r_id} in channel {channel_id}: {ch_err}")

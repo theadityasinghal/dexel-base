@@ -6,6 +6,8 @@ from typing import Any, Dict, Optional, Tuple, List
 
 import asyncpg
 
+SCALAR_MULTIPLIERS = ("base", "text", "voice")
+
 logger = logging.getLogger("dexel.db")
 
 
@@ -13,83 +15,7 @@ class ActivityMixin:
     pool: Any
 
     # --- Activity Tracking (Supabase) ---
-    async def set_activity_window_days(self, guild_id: int, days: int) -> None:
-        await self.pool.execute(
-            """
-            INSERT INTO guild_activity_settings (guild_id, activity_window_days)
-            VALUES ($1, $2)
-            ON CONFLICT (guild_id) DO UPDATE SET activity_window_days = EXCLUDED.activity_window_days
-            """,
-            guild_id,
-            days,
-        )
-
-    async def set_remove_old_roles(self, guild_id: int, remove: bool) -> None:
-        await self.pool.execute(
-            """
-            INSERT INTO guild_activity_settings (guild_id, remove_old_roles)
-            VALUES ($1, $2)
-            ON CONFLICT (guild_id) DO UPDATE SET remove_old_roles = EXCLUDED.remove_old_roles
-            """,
-            guild_id,
-            remove,
-        )
-
-    async def set_activity_notify_dm(self, guild_id: int, enabled: bool) -> None:
-        await self.pool.execute(
-            """
-            INSERT INTO guild_activity_settings (guild_id, notify_dm)
-            VALUES ($1, $2)
-            ON CONFLICT (guild_id) DO UPDATE SET notify_dm = EXCLUDED.notify_dm
-            """,
-            guild_id,
-            enabled,
-        )
-
-    async def set_activity_notify_dedicated_channel(self, guild_id: int, enabled: bool) -> None:
-        await self.pool.execute(
-            """
-            INSERT INTO guild_activity_settings (guild_id, notify_dedicated_channel)
-            VALUES ($1, $2)
-            ON CONFLICT (guild_id) DO UPDATE SET notify_dedicated_channel = EXCLUDED.notify_dedicated_channel
-            """,
-            guild_id,
-            enabled,
-        )
-
-    async def set_activity_notify_current_channel(self, guild_id: int, enabled: bool) -> None:
-        await self.pool.execute(
-            """
-            INSERT INTO guild_activity_settings (guild_id, notify_current_channel)
-            VALUES ($1, $2)
-            ON CONFLICT (guild_id) DO UPDATE SET notify_current_channel = EXCLUDED.notify_current_channel
-            """,
-            guild_id,
-            enabled,
-        )
-
-    async def set_activity_dedicated_channel_id(self, guild_id: int, channel_id: Optional[int]) -> None:
-        await self.pool.execute(
-            """
-            INSERT INTO guild_activity_settings (guild_id, dedicated_channel_id)
-            VALUES ($1, $2)
-            ON CONFLICT (guild_id) DO UPDATE SET dedicated_channel_id = EXCLUDED.dedicated_channel_id
-            """,
-            guild_id,
-            channel_id,
-        )
-
-    async def set_activity_role_gain_message(self, guild_id: int, message: str) -> None:
-        await self.pool.execute(
-            """
-            INSERT INTO guild_activity_settings (guild_id, role_gain_message)
-            VALUES ($1, $2)
-            ON CONFLICT (guild_id) DO UPDATE SET role_gain_message = EXCLUDED.role_gain_message
-            """,
-            guild_id,
-            message,
-        )
-
+    # Settings (guild_activity_settings) go through get_module_config("activity") / update_module_config.
     async def add_activity_role_tier(self, guild_id: int, role_id: int, points: int) -> None:
         await self.pool.execute(
             """
@@ -131,12 +57,12 @@ class ActivityMixin:
 
     async def flush_activity_data(
         self,
-        raw_records: list[tuple[int, int, Optional[int], str, Any]],
-        hourly_counts: list[tuple[int, int, str, Any, float]],
-        daily_counts: list[tuple[int, int, str, Any, float]],
-        monthly_counts: list[tuple[int, int, str, Any, float]],
+        raw_records: Optional[list] = None,
+        hourly_counts: Optional[list] = None,
+        daily_counts: Optional[list] = None,
+        monthly_counts: Optional[list] = None,
     ) -> None:
-        """Batch insert raw points and update rollup counts in database with safe chunking."""
+        """Batch update activity rollup counts in database with safe chunking (raw events aggregated in memory)."""
         CHUNK_SIZE = 2000
 
         async def _exec_chunked(conn, query: str, items: list) -> None:
@@ -145,104 +71,125 @@ class ActivityMixin:
 
         async with self.pool.acquire() as conn:
             async with conn.transaction():
-                if raw_records:
-                    await _exec_chunked(
-                        conn,
-                        """
-                        INSERT INTO user_activity_raw (user_id, guild_id, channel_id, source, timestamp)
-                        VALUES ($1, $2, $3, $4, $5)
-                        """,
-                        raw_records,
-                    )
                 if hourly_counts:
-                    await _exec_chunked(
-                        conn,
+                    query_h = (
                         """
+                        INSERT INTO user_activity_hourly (guild_id, user_id, source, hour, points, count)
+                        VALUES ($1, $2, $3, $4, $5, $6)
+                        ON CONFLICT (guild_id, user_id, hour, source)
+                        DO UPDATE SET points = user_activity_hourly.points + EXCLUDED.points,
+                                      count = user_activity_hourly.count + EXCLUDED.count
+                        """
+                        if len(hourly_counts[0]) >= 6
+                        else """
                         INSERT INTO user_activity_hourly (guild_id, user_id, source, hour, points)
                         VALUES ($1, $2, $3, $4, $5)
                         ON CONFLICT (guild_id, user_id, hour, source)
                         DO UPDATE SET points = user_activity_hourly.points + EXCLUDED.points
-                        """,
-                        hourly_counts,
-                    )
-                if daily_counts:
-                    await _exec_chunked(
-                        conn,
                         """
+                    )
+                    await _exec_chunked(conn, query_h, hourly_counts)
+                if daily_counts:
+                    query_d = (
+                        """
+                        INSERT INTO user_activity_daily (guild_id, user_id, source, day, points, count)
+                        VALUES ($1, $2, $3, $4, $5, $6)
+                        ON CONFLICT (guild_id, user_id, day, source)
+                        DO UPDATE SET points = user_activity_daily.points + EXCLUDED.points,
+                                      count = user_activity_daily.count + EXCLUDED.count
+                        """
+                        if len(daily_counts[0]) >= 6
+                        else """
                         INSERT INTO user_activity_daily (guild_id, user_id, source, day, points)
                         VALUES ($1, $2, $3, $4, $5)
                         ON CONFLICT (guild_id, user_id, day, source)
                         DO UPDATE SET points = user_activity_daily.points + EXCLUDED.points
-                        """,
-                        daily_counts,
-                    )
-                if monthly_counts:
-                    await _exec_chunked(
-                        conn,
                         """
+                    )
+                    await _exec_chunked(conn, query_d, daily_counts)
+                if monthly_counts:
+                    query_m = (
+                        """
+                        INSERT INTO user_activity_monthly (guild_id, user_id, source, month, points, count)
+                        VALUES ($1, $2, $3, $4, $5, $6)
+                        ON CONFLICT (guild_id, user_id, month, source)
+                        DO UPDATE SET points = user_activity_monthly.points + EXCLUDED.points,
+                                      count = user_activity_monthly.count + EXCLUDED.count
+                        """
+                        if len(monthly_counts[0]) >= 6
+                        else """
                         INSERT INTO user_activity_monthly (guild_id, user_id, source, month, points)
                         VALUES ($1, $2, $3, $4, $5)
                         ON CONFLICT (guild_id, user_id, month, source)
                         DO UPDATE SET points = user_activity_monthly.points + EXCLUDED.points
-                        """,
-                        monthly_counts,
+                        """
                     )
+                    await _exec_chunked(conn, query_m, monthly_counts)
 
-    async def load_activity_hourly_rollups(self) -> list[asyncpg.Record]:
+    async def cleanup_activity_hourly(self, days: int = 30) -> int:
+        """Purge hourly activity rollups older than the retention threshold (defaults to 30 days)."""
+        try:
+            res = await self.pool.execute(
+                "DELETE FROM user_activity_hourly WHERE hour < NOW() - make_interval(days => $1)",
+                days,
+            )
+            parts = res.split()
+            return int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+        except Exception as e:
+            logger.error(f"Failed to clean up hourly activity rollups: {e}")
+            return 0
+
+    async def cleanup_activity_daily(self, days: int = 180) -> int:
+        """Purge daily activity rollups older than the retention threshold (defaults to 180 days)."""
+        try:
+            res = await self.pool.execute(
+                "DELETE FROM user_activity_daily WHERE day < CURRENT_DATE - make_interval(days => $1)",
+                days,
+            )
+            parts = res.split()
+            return int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+        except Exception as e:
+            logger.error(f"Failed to clean up daily activity rollups: {e}")
+            return 0
+
+    async def load_activity_hourly_rollups(self, days: int = 15, guild_id: Optional[int] = None) -> list[asyncpg.Record]:
+        """Hourly rollups for servers with Activity on (or one server), last `days` days."""
         return await self.pool.fetch(
             """
-            SELECT guild_id, user_id, source, hour, points
+            SELECT guild_id, user_id, source, hour, points, count
             FROM user_activity_hourly
-            WHERE hour >= NOW() - INTERVAL '15 days'
-            """
+            WHERE hour >= NOW() - make_interval(days => $1)
+              AND ($2::bigint IS NULL OR guild_id = $2)
+              AND ($2::bigint IS NOT NULL OR guild_id IN
+                   (SELECT guild_id FROM guild_gates WHERE (config_gates->>'activity')::boolean))
+            """,
+            days, guild_id,
         )
 
-    async def load_activity_daily_rollups(self) -> list[asyncpg.Record]:
+    async def load_activity_daily_rollups(self, days: int = 365, guild_id: Optional[int] = None) -> list[asyncpg.Record]:
+        """Daily rollups for servers with Activity on (or one server): today and the `days` full days before."""
         return await self.pool.fetch(
             """
-            SELECT guild_id, user_id, source, day, points
+            SELECT guild_id, user_id, source, day, points, count
             FROM user_activity_daily
-            WHERE day >= CURRENT_DATE - INTERVAL '720 days'
-            """
-        )
-
-    async def load_activity_monthly_rollups(self) -> list[asyncpg.Record]:
-        return await self.pool.fetch(
-            "SELECT guild_id, user_id, source, month, points FROM user_activity_monthly"
+            WHERE day >= (NOW() AT TIME ZONE 'UTC')::date - $1::int
+              AND ($2::bigint IS NULL OR guild_id = $2)
+              AND ($2::bigint IS NOT NULL OR guild_id IN
+                   (SELECT guild_id FROM guild_gates WHERE (config_gates->>'activity')::boolean))
+            """,
+            days, guild_id,
         )
 
     async def load_all_guild_activity_settings(self) -> list[asyncpg.Record]:
         return await self.pool.fetch(
-            "SELECT guild_id, activity_window_days, remove_old_roles, notify_dm, notify_dedicated_channel, notify_current_channel, dedicated_channel_id, role_gain_message FROM guild_activity_settings"
-        )
-
-    async def get_guild_activity_settings(self, guild_id: int) -> Dict[str, Any]:
-        row = await self.pool.fetchrow(
             """
-            SELECT activity_window_days, remove_old_roles, notify_dm, notify_dedicated_channel, notify_current_channel, dedicated_channel_id, role_gain_message
-            FROM guild_activity_settings WHERE guild_id = $1
-            """,
-            guild_id,
+            SELECT s.guild_id, COALESCE((g.config_gates->>'activity')::boolean, FALSE) AS enabled,
+                   s.activity_window_days, s.remove_old_roles, s.notify_dm, s.notify_dedicated_channel,
+                   s.notify_current_channel, s.dedicated_channel_id, s.role_gain_message
+            FROM guild_activity_settings s
+            LEFT JOIN guild_gates g ON g.guild_id = s.guild_id
+            """
         )
-        if not row:
-            return {
-                "activity_window_days": 7,
-                "remove_old_roles": False,
-                "notify_dm": True,
-                "notify_dedicated_channel": False,
-                "notify_current_channel": False,
-                "dedicated_channel_id": None,
-                "role_gain_message": "{user} reached the **{role}** activity tier with **{points}** points!",
-            }
-        return {
-            "activity_window_days": row["activity_window_days"] or 7,
-            "remove_old_roles": bool(row["remove_old_roles"]),
-            "notify_dm": row["notify_dm"] if row["notify_dm"] is not None else True,
-            "notify_dedicated_channel": bool(row["notify_dedicated_channel"]),
-            "notify_current_channel": bool(row["notify_current_channel"]),
-            "dedicated_channel_id": row["dedicated_channel_id"],
-            "role_gain_message": row["role_gain_message"] or "{user} reached the **{role}** activity tier with **{points}** points!",
-        }
 
     async def load_all_activity_role_tiers(self) -> list[asyncpg.Record]:
         return await self.pool.fetch("SELECT guild_id, role_id, required_points FROM activity_role_tiers")
@@ -256,23 +203,24 @@ class ActivityMixin:
     async def load_all_activity_blacklists(self) -> list[asyncpg.Record]:
         return await self.pool.fetch("SELECT guild_id, target_id, blacklist_type FROM activity_blacklists")
 
+    async def get_guild_activity_blacklists(self, guild_id: int) -> list[asyncpg.Record]:
+        return await self.pool.fetch(
+            "SELECT target_id, blacklist_type FROM activity_blacklists WHERE guild_id = $1",
+            guild_id,
+        )
+
     # --- User Settings & Activity Multipliers ---
     async def get_user_notification_settings(self, user_id: int) -> Dict[str, bool]:
         """Fetch all notification toggles for a user with default True values."""
         row = await self.pool.fetchrow(
-            "SELECT activity_notifications, reward_notifications, vote_reminders FROM user_settings WHERE user_id = $1",
+            "SELECT activity_notifications, reward_notifications FROM user_settings WHERE user_id = $1",
             user_id,
         )
         if not row:
-            return {"activity_notifications": True, "reward_notifications": True, "vote_reminders": True}
+            return {"activity_notifications": True, "reward_notifications": True}
         act = row["activity_notifications"] if row["activity_notifications"] is not None else True
         rew = row["reward_notifications"] if row["reward_notifications"] is not None else True
-        vote = row["vote_reminders"] if row["vote_reminders"] is not None else True
-        return {
-            "activity_notifications": bool(act),
-            "reward_notifications": bool(rew),
-            "vote_reminders": bool(vote),
-        }
+        return {"activity_notifications": bool(act), "reward_notifications": bool(rew)}
 
     async def get_user_notification_setting(self, user_id: int) -> bool:
         """Fetch activity notification toggle (backwards compatible)."""
@@ -314,60 +262,44 @@ class ActivityMixin:
             enabled,
         )
 
-    async def get_user_vote_reminder_setting(self, user_id: int) -> bool:
-        """Fetch vote reminder notification toggle."""
-        row = await self.pool.fetchrow(
-            "SELECT vote_reminders FROM user_settings WHERE user_id = $1",
-            user_id,
-        )
-        return bool(row["vote_reminders"]) if row and row["vote_reminders"] is not None else True
-
-    async def set_user_vote_reminder_setting(self, user_id: int, enabled: bool) -> None:
-        """Update vote reminder notification toggle."""
+    # --- User Email Subscribers & Preferences ---
+    async def record_user_subscriber(self, user_id: int, email: str, marketing_opt_in: bool = True) -> None:
+        """Record or update a user email subscriber and their marketing preferences."""
         await self.pool.execute(
             """
-            INSERT INTO user_settings (user_id, vote_reminders)
-            VALUES ($1, $2)
-            ON CONFLICT (user_id) DO UPDATE SET vote_reminders = EXCLUDED.vote_reminders
+            INSERT INTO user_subscribers (user_id, email, marketing_opt_in, subscribed_at, updated_at)
+            VALUES ($1, $2, $3, NOW(), NOW())
+            ON CONFLICT (user_id) DO UPDATE SET
+                email = EXCLUDED.email,
+                marketing_opt_in = EXCLUDED.marketing_opt_in,
+                updated_at = NOW();
             """,
             user_id,
-            enabled,
+            email,
+            marketing_opt_in,
         )
 
-    # --- User Legal Agreements (Terms of Service & Privacy Policy) ---
-    async def has_accepted_terms(self, user_id: int) -> bool:
-        """Check if a user has accepted the Terms of Service and Privacy Policy."""
+    async def get_user_subscriber(self, user_id: int) -> Optional[Dict[str, Any]]:
+        """Fetch subscriber details for a given user ID."""
         row = await self.pool.fetchrow(
-            "SELECT 1 FROM user_agreements WHERE user_id = $1;",
+            "SELECT user_id, email, marketing_opt_in, subscribed_at, updated_at FROM user_subscribers WHERE user_id = $1;",
             user_id,
         )
-        return row is not None
-
-    async def record_terms_acceptance(self, user_id: int) -> None:
-        """Record that a user has accepted the Terms of Service and Privacy Policy."""
-        await self.pool.execute(
-            """
-            INSERT INTO user_agreements (user_id, accepted_at)
-            VALUES ($1, NOW())
-            ON CONFLICT (user_id) DO UPDATE SET accepted_at = COALESCE(user_agreements.accepted_at, EXCLUDED.accepted_at, NOW());
-            """,
-            user_id,
-        )
-
-    async def get_terms_acceptance_time(self, user_id: int) -> Optional[datetime]:
-        """Fetch the timestamp when a user accepted the Terms of Service and Privacy Policy."""
-        row = await self.pool.fetchrow(
-            "SELECT accepted_at FROM user_agreements WHERE user_id = $1;",
-            user_id,
-        )
-        return row["accepted_at"] if row and row.get("accepted_at") else None
-
-    async def load_all_accepted_terms_users(self) -> set[int]:
-        """Load all user IDs who have accepted the Terms of Service and Privacy Policy."""
-        rows = await self.pool.fetch("SELECT user_id FROM user_agreements;")
-        return {int(row["user_id"]) for row in rows}
+        if not row:
+            return None
+        return {
+            "user_id": str(row["user_id"]),
+            "email": row["email"],
+            "marketing_opt_in": bool(row["marketing_opt_in"]),
+            "subscribed_at": row["subscribed_at"].isoformat() if row["subscribed_at"] else None,
+            "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
+        }
 
     async def add_activity_multiplier(self, guild_id: int, target_id: int, mult_type: str, multiplier: float) -> None:
+        # Server-wide multipliers (base / text / voice) have no target: always stored as target 0, so the primary key
+        # keeps exactly one row per type (two different ids used to create two rows that flipped after a restart).
+        if mult_type in SCALAR_MULTIPLIERS:
+            target_id = 0
         await self.pool.execute(
             """
             INSERT INTO activity_multipliers (guild_id, target_id, multiplier_type, multiplier)
@@ -380,6 +312,22 @@ class ActivityMixin:
             multiplier,
         )
 
+    async def remove_activity_multiplier(self, guild_id: int, target_id: int, mult_type: str) -> None:
+        if mult_type in SCALAR_MULTIPLIERS:
+            target_id = 0
+        await self.pool.execute(
+            "DELETE FROM activity_multipliers WHERE guild_id = $1 AND target_id = $2 AND multiplier_type = $3",
+            guild_id,
+            target_id,
+            mult_type,
+        )
+
     async def load_all_activity_multipliers(self) -> list[asyncpg.Record]:
         return await self.pool.fetch("SELECT guild_id, target_id, multiplier_type, multiplier FROM activity_multipliers")
+
+    async def get_guild_activity_multipliers(self, guild_id: int) -> list[asyncpg.Record]:
+        return await self.pool.fetch(
+            "SELECT target_id, multiplier_type, multiplier FROM activity_multipliers WHERE guild_id = $1",
+            guild_id,
+        )
 

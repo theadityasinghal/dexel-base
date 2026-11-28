@@ -1,7 +1,8 @@
 import asyncio
+import logging
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import discord
 from discord import app_commands
@@ -9,7 +10,9 @@ from discord.ext import commands, tasks
 
 from utils.autolog_dispatcher import AutoLogDispatcher, ModActionLogView, deduplicator
 from utils.decorators import require_bot_in_guild
+from utils.permissions import check as perm_check, require_perm
 from utils.rate_limiter import command_cooldown
+from utils.time_parser import parse_relative_time
 from utils.ui import (
     EMOJI_REPLY,
     EMOJI_REPLYCONT,
@@ -18,10 +21,18 @@ from utils.ui import (
     create_v2_card_view,
     create_v2_card_container,
 )
+from utils.members import resolve_member
+
+logger = logging.getLogger("dexel.moderation")
+
+MODULE = "moderation"
 
 
 def parse_duration_seconds(duration_str: str) -> Optional[int]:
-    """Parse duration strings like 30s, 15m, 2h, 1d, 7d, 2w into seconds."""
+    """Parse duration strings like 30s, 15m, 2h, 1h30m, 1d, 7d, 2w into seconds."""
+    td = parse_relative_time(duration_str)
+    if td:
+        return int(td.total_seconds())
     match = re.fullmatch(r"(\d+)\s*([smhdw])", duration_str.strip().lower())
     if not match:
         return None
@@ -79,6 +90,17 @@ async def notify_moderated_user(
         return False
 
 
+def protected_channels(guild: discord.Guild) -> set:
+    """Community channels Discord won't let us delete (rules, updates, safety alerts)."""
+    protected = {
+        getattr(guild, "rules_channel", None),
+        getattr(guild, "public_updates_channel", None),
+        getattr(guild, "safety_alerts_channel", None),
+    }
+    protected.discard(None)
+    return protected
+
+
 class NukeConfirmView(ModernV2LayoutView):
     """Interactive confirmation prompt before executing a channel nuke."""
 
@@ -90,9 +112,11 @@ class NukeConfirmView(ModernV2LayoutView):
         reason: Optional[str] = None,
         preserve_pins: bool = False,
         timeout: float = 45.0,
+        cog: Optional["Moderation"] = None,
     ):
         super().__init__(timeout=timeout)
         self.bot = bot
+        self.cog = cog
         self.moderator = moderator
         self.target_channel = target_channel
         self.reason = reason or "No reason provided."
@@ -107,10 +131,10 @@ class NukeConfirmView(ModernV2LayoutView):
             title="⚠️ Confirm Channel Nuke",
             description=(
                 f"Are you sure you want to nuke {self.target_channel.mention} (`#{self.target_channel.name}`)?\n\n"
-                f"• All messages and attachments will be **permanently wiped**.\n"
-                f"• The channel will be re-created with identical permissions, topic, and category.\n"
-                f"• Pinned messages will be **{'preserved & reposted' if self.preserve_pins else 'deleted'}**.\n"
-                f"• This action **cannot** be undone."
+                f"{EMOJI_REPLYCONT} All messages and attachments will be **permanently wiped**.\n"
+                f"{EMOJI_REPLYCONT} The channel will be re-created with identical permissions, topic, and category.\n"
+                f"{EMOJI_REPLYCONT} Pinned messages will be **{'preserved & reposted' if self.preserve_pins else 'deleted'}**.\n"
+                f"{EMOJI_REPLY} This action **cannot** be undone."
             ),
             fields=[
                 ("Channel", f"{self.target_channel.mention} (`{self.target_channel.id}`)", True),
@@ -176,6 +200,10 @@ class NukeConfirmView(ModernV2LayoutView):
         await interaction.response.edit_message(view=view)
 
     async def _on_confirm(self, interaction: discord.Interaction) -> None:
+        allowed, reason = perm_check(interaction.user, MODULE, "components", "nuke_confirm", channel=self.target_channel)
+        if not allowed:
+            await interaction.response.send_message(reason, ephemeral=True)
+            return
         self.confirmed = True
         self.stop()
 
@@ -187,122 +215,51 @@ class NukeConfirmView(ModernV2LayoutView):
             )
             return
 
+        # Check Community protected channels
+        if self.target_channel in protected_channels(guild):
+            await interaction.response.send_message(
+                f"Cannot nuke {self.target_channel.mention}: Channel is protected by Community server settings.",
+                ephemeral=True,
+            )
+            return
+
+        cog = self.cog or self.bot.get_cog("Moderation")
+        if cog is None:
+            await interaction.response.send_message("Moderation isn't loaded right now. Try again in a moment.", ephemeral=True)
+            return
+
         # Defer the interaction update
         try:
             await interaction.response.defer(ephemeral=True)
         except (discord.NotFound, discord.HTTPException):
             pass
 
-        # 1. Fetch pinned messages if preserve_pins is True
-        pinned_messages = []
-        if self.preserve_pins:
-            try:
-                pinned_messages = await self.target_channel.pins()
-            except (discord.Forbidden, discord.HTTPException):
-                pass
-
-        # 2. Record channel position & parameters
         orig_name = self.target_channel.name
-        orig_position = self.target_channel.position
-        orig_id = self.target_channel.id
-
-        audit_reason = f"Channel Nuked by {self.moderator} ({self.moderator.id}): {self.reason}"
-
-        try:
-            # 3. Clone the channel
-            new_channel = await self.target_channel.clone(
-                name=orig_name,
-                reason=audit_reason,
-            )
-            # Ensure position is preserved
+        ok, message, new_channel = await cog.nuke_channel(
+            guild,
+            self.moderator,
+            self.target_channel,
+            self.reason,
+            preserve_pins=self.preserve_pins,
+        )
+        if not ok:
             try:
-                await new_channel.edit(position=orig_position, reason=audit_reason)
-            except (discord.Forbidden, discord.HTTPException):
-                pass
-
-            # 4. Delete the original channel
-            try:
-                await self.target_channel.delete(reason=audit_reason)
-            except (discord.Forbidden, discord.HTTPException) as e:
-                await new_channel.delete(reason="Cleanup: failed to delete original channel during nuke")
-                try:
-                    await interaction.followup.send(f"Failed to delete original channel: {e}", ephemeral=True)
-                except Exception:
-                    pass
-                return
-
-        except (discord.Forbidden, discord.HTTPException) as e:
-            try:
-                await interaction.followup.send(f"Failed to clone/nuke channel: {e}", ephemeral=True)
+                await interaction.followup.send(message, ephemeral=True)
             except Exception:
                 pass
             return
 
-        # 5. Repost pinned messages if requested
-        if self.preserve_pins and pinned_messages:
-            for pin_msg in reversed(pinned_messages):
-                try:
-                    embed = discord.Embed(
-                        description=pin_msg.content or "*No text content*",
-                        color=COLOR_DEFAULT,
-                        timestamp=pin_msg.created_at,
-                    )
-                    embed.set_author(
-                        name=f"Pinned Message by {pin_msg.author.display_name}",
-                        icon_url=pin_msg.author.display_avatar.url,
-                    )
-                    if pin_msg.attachments:
-                        embed.set_image(url=pin_msg.attachments[0].url)
-                    reposted = await new_channel.send(embed=embed)
-                    await reposted.pin(reason="Preserved pinned message from channel nuke")
-                except (discord.Forbidden, discord.HTTPException):
-                    pass
-
-        # 6. Post landing banner / embed in new channel
-        try:
-            embed = discord.Embed(
-                title="💣 Channel Nuked",
-                description=f"This channel was nuked and cleanly re-created by {self.moderator.mention}.",
-                color=COLOR_DEFAULT,
-            )
-            embed.add_field(name="Moderator", value=self.moderator.mention, inline=True)
-            embed.add_field(name="Action", value="Channel Reset (Nuke)", inline=True)
-            if self.preserve_pins:
-                embed.add_field(name="Pins Preserved", value=f"`{len(pinned_messages)}` message(s)", inline=True)
-            embed.add_field(name="Reason", value=self.reason, inline=False)
-            embed.set_image(url="https://media.giphy.com/media/HhTXt43pk1I1W/giphy.gif")
-            await new_channel.send(embed=embed)
-        except (discord.Forbidden, discord.HTTPException):
-            pass
-
-        # 7. Record in Database mod_logs
-        db = getattr(self.bot, "db_manager", None)
-        if db:
-            await db.add_mod_log(
-                guild_id=guild.id,
-                target_id=new_channel.id,
-                moderator_id=self.moderator.id,
-                action_type="NUKE",
-                reason=self.reason,
-            )
-
-        deduplicator.mark_action(guild.id, new_channel.id, "NUKE")
-
-        # 8. Dispatch to AutoLog
-        autolog_embed = discord.Embed(
-            title="Channel Nuked",
-            color=COLOR_DEFAULT,
-        )
-        autolog_embed.add_field(name="Channel", value=f"{new_channel.mention} (`#{orig_name}`)", inline=True)
-        autolog_embed.add_field(name="Moderator", value=f"{self.moderator.mention} (`{self.moderator.id}`)", inline=True)
-        autolog_embed.add_field(name="Old Channel ID", value=f"`{orig_id}`", inline=True)
-        autolog_embed.add_field(name="New Channel ID", value=f"`{new_channel.id}`", inline=True)
-        if self.preserve_pins:
-            autolog_embed.add_field(name="Pins Preserved", value=f"`{len(pinned_messages)}`", inline=True)
-        autolog_embed.add_field(name="Reason", value=self.reason, inline=False)
-        autolog_embed.set_thumbnail(url=self.moderator.display_avatar.url)
-
-        await AutoLogDispatcher.dispatch(self.bot, guild, "moderation", "channel_updates", autolog_embed)
+        # Send completion followup if command was executed from another channel
+        if self.target_channel.id != interaction.channel_id:
+            try:
+                completion_view = create_v2_card_view(
+                    title="Channel Nuked Successfully",
+                    description=f"Successfully nuked {self.target_channel.mention} (`#{orig_name}`) and recreated it as {new_channel.mention}.",
+                    accent_color=COLOR_DEFAULT,
+                )
+                await interaction.followup.send(view=completion_view, ephemeral=True)
+            except Exception:
+                pass
 
 
 class Moderation(commands.Cog):
@@ -329,43 +286,693 @@ class Moderation(commands.Cog):
             for record in expired:
                 guild_id, user_id = record["guild_id"], record["user_id"]
                 guild = self.bot.get_guild(guild_id)
-                if guild:
-                    try:
-                        user_obj = discord.Object(id=user_id)
-                        await guild.unban(user_obj, reason="Tempban duration expired (Automatic Unban)")
-                        await db.add_mod_log(
-                            guild_id=guild_id,
-                            target_id=user_id,
-                            moderator_id=self.bot.user.id if self.bot.user else 0,
-                            action_type="UNBAN",
-                            reason="Tempban duration expired (Automatic Unban)",
-                        )
-                        deduplicator.mark_action(guild_id, user_id, "UNBAN")
+                if not guild:
+                    # Shard or guild not yet cached/ready; skip deletion to retry next minute
+                    continue
 
-                        # Dispatch to AutoLog
-                        autolog_embed = discord.Embed(
-                            title="Auto Unban (Tempban Expired)",
-                            description=f"Temporary ban expired for <@{user_id}> (`{user_id}`). User unbanned automatically.",
-                            color=COLOR_DEFAULT,
-                        )
-                        autolog_embed.add_field(name="Target", value=f"<@{user_id}> (`{user_id}`)", inline=True)
-                        autolog_embed.add_field(name="Moderator", value="Dexel System", inline=True)
-                        autolog_embed.add_field(name="Reason", value="Tempban duration expired", inline=False)
-                        await AutoLogDispatcher.dispatch(self.bot, guild, "moderation", "unbans", autolog_embed)
-                    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                        pass
-                await db.remove_temp_ban(guild_id, user_id)
+                unbanned_successfully = False
+                deduplicator.mark_action(guild_id, user_id, "UNBAN")
+                try:
+                    user_obj = discord.Object(id=user_id)
+                    await guild.unban(user_obj, reason="Tempban duration expired (Automatic Unban)")
+                    unbanned_successfully = True
+                    await db.add_mod_log(
+                        guild_id=guild_id,
+                        target_id=user_id,
+                        moderator_id=self.bot.user.id if self.bot.user else 0,
+                        action_type="UNBAN",
+                        reason="Tempban duration expired (Automatic Unban)",
+                    )
+
+                    # Dispatch to AutoLog
+                    autolog_embed = discord.Embed(
+                        title="Auto Unban (Tempban Expired)",
+                        description=f"Temporary ban expired for <@{user_id}> (`{user_id}`). User unbanned automatically.",
+                        color=COLOR_DEFAULT,
+                    )
+                    autolog_embed.add_field(name="Target", value=f"<@{user_id}> (`{user_id}`)", inline=True)
+                    autolog_embed.add_field(name="Moderator", value="Dexel System", inline=True)
+                    autolog_embed.add_field(name="Reason", value="Tempban duration expired", inline=False)
+                    await AutoLogDispatcher.dispatch(self.bot, guild, "moderation", "unbans", autolog_embed)
+                except discord.NotFound:
+                    # User was already unbanned manually
+                    unbanned_successfully = True
+                except (discord.Forbidden, discord.HTTPException) as err:
+                    deduplicator.unmark_action(guild_id, user_id, "UNBAN")
+                    logger.warning(f"[Moderation] Could not auto-unban user {user_id} in guild {guild_id}: {err}")
+                    unbanned_successfully = True
+
+                if unbanned_successfully:
+                    await db.remove_temp_ban(guild_id, user_id)
+
+                await asyncio.sleep(0.5)  # Safe rate-limit pacing between unbans
         except Exception as e:
-            print(f"[Moderation] Error in check_temp_bans loop: {e}")
+            logger.error(f"[Moderation] Error in check_temp_bans loop: {e}", exc_info=True)
 
     @check_temp_bans.before_loop
     async def before_check_temp_bans(self) -> None:
         await self.bot.wait_until_ready()
 
+    # ------------------------------------------------------------------------------------------ services
+    # Shared by the slash commands below, the nuke confirm view and the AI moderation tools
+    # (utils/agent/modules/moderation.py). They take guild / member objects (never an Interaction),
+    # do the hierarchy checks, deduplicator marking, the Discord call, the DM, the mod log and the
+    # AutoLog card, and return (ok, message, info). Member permissions are checked by the caller.
+
+    def _db(self) -> Any:
+        return getattr(self.bot, "db_manager", None)
+
+    @staticmethod
+    def _hierarchy_error(guild: discord.Guild, moderator: Any, target: Any) -> Optional[str]:
+        """check_hierarchy, when both sides are server members (a plain User has no roles)."""
+        if target is None or not hasattr(moderator, "top_role") or not hasattr(target, "top_role"):
+            return None
+        return check_hierarchy(moderator, target, guild.me)
+
+    async def ban_member(
+        self,
+        guild: discord.Guild,
+        moderator: Union[discord.Member, discord.User],
+        user: Union[discord.User, discord.Member],
+        reason: Optional[str] = None,
+        *,
+        delete_message_history: Optional[str] = None,
+        duration: Optional[str] = None,
+        notify_user: bool = True,
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """Ban (or tempban when ``duration`` is set) a user. info: dm_sent, unban_at, tempban_seconds."""
+        mod_reason = reason or "No reason provided."
+        delete_seconds = 0
+        if delete_message_history:
+            parsed_del = parse_duration_seconds(delete_message_history)
+            if parsed_del is None:
+                return False, "Invalid `delete_message_history` format. Use values like `30m`, `2h`, `1d`, `7d`.", {}
+            if parsed_del > 604800:
+                return False, "`delete_message_history` cannot exceed 7 days (7d).", {}
+            delete_seconds = parsed_del
+
+        tempban_seconds = None
+        unban_at = None
+        if duration:
+            tempban_seconds = parse_duration_seconds(duration)
+            if tempban_seconds is None or tempban_seconds <= 0:
+                return False, "Invalid `duration` format. Use values like `30m`, `2h`, `7d`.", {}
+            unban_at = datetime.now(timezone.utc) + timedelta(seconds=tempban_seconds)
+
+        # Hierarchy check if member is in guild
+        member = await resolve_member(guild, user.id)
+        err = self._hierarchy_error(guild, moderator, member)
+        if err:
+            return False, err, {}
+
+        dm_sent = False
+        if notify_user:
+            dm_sent = await notify_moderated_user(
+                target=user,
+                guild=guild,
+                action="Temporarily Banned" if duration else "Banned",
+                reason=mod_reason,
+                duration=duration,
+            )
+
+        # Pre-mark deduplicator before Discord API call to prevent race condition with gateway event listener
+        deduplicator.mark_action(guild.id, user.id, "BAN")
+        try:
+            await guild.ban(
+                user,
+                reason=f"{mod_reason} (By {moderator})",
+                delete_message_seconds=delete_seconds,
+            )
+        except discord.Forbidden:
+            deduplicator.unmark_action(guild.id, user.id, "BAN")
+            return False, "I do not have permissions to ban this user.", {}
+        except discord.HTTPException as e:
+            deduplicator.unmark_action(guild.id, user.id, "BAN")
+            return False, f"Failed to ban user: {e}", {}
+
+        db = self._db()
+        if db:
+            await db.add_mod_log(
+                guild_id=guild.id,
+                target_id=user.id,
+                moderator_id=moderator.id,
+                action_type="TEMPBAN" if duration else "BAN",
+                reason=mod_reason,
+                duration_seconds=tempban_seconds,
+            )
+            if duration and unban_at:
+                await db.add_temp_ban(guild_id=guild.id, user_id=user.id, unban_at=unban_at)
+
+        # Dispatch Rich Mod Action Card to AutoLog channel
+        autolog_embed = discord.Embed(
+            title=f"Member Banned {'(Temporary)' if duration else '(Permanent)'}",
+            color=COLOR_DEFAULT,
+        )
+        autolog_embed.set_author(name=f"{user} ({user.id})", icon_url=user.display_avatar.url)
+        autolog_embed.add_field(name="Target", value=f"{user.mention} (`{user.id}`)", inline=True)
+        autolog_embed.add_field(name="Moderator", value=f"{moderator.mention} (`{moderator.id}`)", inline=True)
+        if duration and unban_at:
+            autolog_embed.add_field(name="Duration", value=f"`{duration}` (Expires <t:{int(unban_at.timestamp())}:R>)", inline=True)
+        if delete_message_history:
+            autolog_embed.add_field(name="Purged Messages", value=f"`{delete_message_history}`", inline=True)
+        autolog_embed.add_field(name="DM Status", value="Sent" if dm_sent else ("Disabled" if not notify_user else "Blocked"), inline=True)
+        autolog_embed.add_field(name="Reason", value=mod_reason, inline=False)
+        autolog_embed.set_thumbnail(url=user.display_avatar.url)
+        action_view = ModActionLogView(self.bot, guild.id, user.id, action_type="TEMPBAN" if duration else "BAN")
+        await AutoLogDispatcher.dispatch(self.bot, guild, "moderation", "bans", autolog_embed, view=action_view)
+
+        name = getattr(user, "display_name", None) or str(user)
+        what = f"Banned {name} for {duration}" if duration else f"Banned {name}"
+        return True, f"{what}.", {"dm_sent": dm_sent, "unban_at": unban_at, "tempban_seconds": tempban_seconds}
+
+    async def kick_member(
+        self,
+        guild: discord.Guild,
+        moderator: Union[discord.Member, discord.User],
+        member: discord.Member,
+        reason: Optional[str] = None,
+        *,
+        notify_user: bool = True,
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """Kick a member. info: dm_sent."""
+        mod_reason = reason or "No reason provided."
+        err = self._hierarchy_error(guild, moderator, member)
+        if err:
+            return False, err, {}
+
+        dm_sent = False
+        if notify_user:
+            dm_sent = await notify_moderated_user(target=member, guild=guild, action="Kicked", reason=mod_reason)
+
+        # Pre-mark deduplicator before Discord API call to prevent race condition with gateway event listener
+        deduplicator.mark_action(guild.id, member.id, "KICK")
+        try:
+            await member.kick(reason=f"{mod_reason} (By {moderator})")
+        except discord.Forbidden:
+            deduplicator.unmark_action(guild.id, member.id, "KICK")
+            return False, "I do not have permissions to kick this user.", {}
+        except discord.HTTPException as e:
+            deduplicator.unmark_action(guild.id, member.id, "KICK")
+            return False, f"Failed to kick user: {e}", {}
+
+        db = self._db()
+        if db:
+            await db.add_mod_log(
+                guild_id=guild.id,
+                target_id=member.id,
+                moderator_id=moderator.id,
+                action_type="KICK",
+                reason=mod_reason,
+            )
+
+        autolog_embed = discord.Embed(title="Member Kicked", color=COLOR_DEFAULT)
+        autolog_embed.set_author(name=f"{member} ({member.id})", icon_url=member.display_avatar.url)
+        autolog_embed.add_field(name="Target", value=f"{member.mention} (`{member.id}`)", inline=True)
+        autolog_embed.add_field(name="Moderator", value=f"{moderator.mention} (`{moderator.id}`)", inline=True)
+        autolog_embed.add_field(name="DM Status", value="Sent" if dm_sent else ("Disabled" if not notify_user else "Blocked"), inline=True)
+        autolog_embed.add_field(name="Reason", value=mod_reason, inline=False)
+        autolog_embed.set_thumbnail(url=member.display_avatar.url)
+        action_view = ModActionLogView(self.bot, guild.id, member.id, action_type="KICK")
+        await AutoLogDispatcher.dispatch(self.bot, guild, "moderation", "kicks", autolog_embed, view=action_view)
+
+        return True, f"Kicked {member.display_name}.", {"dm_sent": dm_sent}
+
+    async def timeout_member(
+        self,
+        guild: discord.Guild,
+        moderator: Union[discord.Member, discord.User],
+        member: discord.Member,
+        duration: str,
+        reason: Optional[str] = None,
+        *,
+        notify_user: bool = True,
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """Time a member out for ``duration`` (5m, 1h, 28d). "0s"/"remove" lifts it instead.
+
+        info: dm_sent, until, seconds; or lifted=True when the timeout was removed.
+        """
+        mod_reason = reason or "No reason provided."
+        err = self._hierarchy_error(guild, moderator, member)
+        if err:
+            return False, err, {}
+
+        if duration.strip().lower() in ("0", "0s", "remove", "untimeout"):
+            ok, message, info = await self.untimeout_member(guild, moderator, member, reason)
+            return ok, message, {**info, "lifted": True}
+
+        seconds = parse_duration_seconds(duration)
+        if seconds is None or seconds <= 0:
+            return False, "Invalid `duration` format. Use values like `5m`, `1h`, `1d`, `7d`, or `28d`.", {}
+        if seconds > 2419200:  # 28 days
+            return False, "Timeout duration cannot exceed 28 days.", {}
+
+        until = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+
+        dm_sent = False
+        if notify_user:
+            dm_sent = await notify_moderated_user(
+                target=member, guild=guild, action="Timed Out", reason=mod_reason, duration=duration
+            )
+
+        # Pre-mark deduplicator before Discord API call to prevent race condition with gateway event listener
+        deduplicator.mark_action(guild.id, member.id, "TIMEOUT")
+        try:
+            await member.timeout(until, reason=f"{mod_reason} (By {moderator})")
+        except discord.Forbidden:
+            deduplicator.unmark_action(guild.id, member.id, "TIMEOUT")
+            return False, "I do not have permissions to timeout this user.", {}
+        except discord.HTTPException as e:
+            deduplicator.unmark_action(guild.id, member.id, "TIMEOUT")
+            return False, f"Failed to timeout user: {e}", {}
+
+        db = self._db()
+        if db:
+            await db.add_mod_log(
+                guild_id=guild.id,
+                target_id=member.id,
+                moderator_id=moderator.id,
+                action_type="TIMEOUT",
+                reason=mod_reason,
+                duration_seconds=seconds,
+            )
+
+        autolog_embed = discord.Embed(title="Member Timed Out", color=COLOR_DEFAULT)
+        autolog_embed.set_author(name=f"{member} ({member.id})", icon_url=member.display_avatar.url)
+        autolog_embed.add_field(name="Target", value=f"{member.mention} (`{member.id}`)", inline=True)
+        autolog_embed.add_field(name="Moderator", value=f"{moderator.mention} (`{moderator.id}`)", inline=True)
+        autolog_embed.add_field(name="Duration", value=f"`{duration}` (Expires <t:{int(until.timestamp())}:R>)", inline=True)
+        autolog_embed.add_field(name="DM Status", value="Sent" if dm_sent else ("Disabled" if not notify_user else "Blocked"), inline=True)
+        autolog_embed.add_field(name="Reason", value=mod_reason, inline=False)
+        autolog_embed.set_thumbnail(url=member.display_avatar.url)
+        action_view = ModActionLogView(self.bot, guild.id, member.id, action_type="TIMEOUT")
+        await AutoLogDispatcher.dispatch(self.bot, guild, "moderation", "timeouts", autolog_embed, view=action_view)
+
+        return True, f"Timed out {member.display_name} for {duration}.", {"dm_sent": dm_sent, "until": until, "seconds": seconds}
+
+    async def untimeout_member(
+        self,
+        guild: discord.Guild,
+        moderator: Union[discord.Member, discord.User],
+        member: discord.Member,
+        reason: Optional[str] = None,
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """Lift a member's timeout."""
+        mod_reason = reason or "No reason provided."
+        err = self._hierarchy_error(guild, moderator, member)
+        if err:
+            return False, err, {}
+
+        # Pre-mark deduplicator before Discord API call to prevent race condition with gateway event listener
+        deduplicator.mark_action(guild.id, member.id, "UNTIMEOUT")
+        try:
+            await member.timeout(None, reason=f"Timeout lifted by {moderator}: {mod_reason}")
+        except discord.Forbidden:
+            deduplicator.unmark_action(guild.id, member.id, "UNTIMEOUT")
+            return False, "I do not have permissions to remove timeouts.", {}
+        except discord.HTTPException as e:
+            deduplicator.unmark_action(guild.id, member.id, "UNTIMEOUT")
+            return False, f"Failed to remove timeout: {e}", {}
+
+        db = self._db()
+        if db:
+            await db.add_mod_log(
+                guild_id=guild.id,
+                target_id=member.id,
+                moderator_id=moderator.id,
+                action_type="UNTIMEOUT",
+                reason=mod_reason,
+            )
+
+        autolog_embed = discord.Embed(title="Member Timeout Removed", color=COLOR_DEFAULT)
+        autolog_embed.set_author(name=f"{member} ({member.id})", icon_url=member.display_avatar.url)
+        autolog_embed.add_field(name="Target", value=f"{member.mention} (`{member.id}`)", inline=True)
+        autolog_embed.add_field(name="Moderator", value=f"{moderator.mention} (`{moderator.id}`)", inline=True)
+        autolog_embed.add_field(name="Reason", value=mod_reason, inline=False)
+        autolog_embed.set_thumbnail(url=member.display_avatar.url)
+        await AutoLogDispatcher.dispatch(self.bot, guild, "moderation", "timeouts", autolog_embed)
+
+        return True, f"Removed {member.display_name}'s timeout.", {}
+
+    async def unban_user(
+        self,
+        guild: discord.Guild,
+        moderator: Union[discord.Member, discord.User],
+        user: discord.User,
+        reason: Optional[str] = None,
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """Unban a user and drop any pending tempban."""
+        mod_reason = reason or "No reason provided."
+
+        # Pre-mark deduplicator before Discord API call to prevent race condition with gateway event listener
+        deduplicator.mark_action(guild.id, user.id, "UNBAN")
+        try:
+            await guild.unban(user, reason=f"{mod_reason} (By {moderator})")
+        except discord.NotFound:
+            deduplicator.unmark_action(guild.id, user.id, "UNBAN")
+            return False, "This user is not currently banned.", {}
+        except discord.Forbidden:
+            deduplicator.unmark_action(guild.id, user.id, "UNBAN")
+            return False, "I do not have permissions to unban users.", {}
+        except discord.HTTPException as e:
+            deduplicator.unmark_action(guild.id, user.id, "UNBAN")
+            return False, f"Failed to unban user: {e}", {}
+
+        db = self._db()
+        if db:
+            await db.add_mod_log(
+                guild_id=guild.id,
+                target_id=user.id,
+                moderator_id=moderator.id,
+                action_type="UNBAN",
+                reason=mod_reason,
+            )
+            await db.remove_temp_ban(guild.id, user.id)
+
+        autolog_embed = discord.Embed(title="Member Unbanned", color=COLOR_DEFAULT)
+        autolog_embed.set_author(name=f"{user} ({user.id})", icon_url=user.display_avatar.url)
+        autolog_embed.add_field(name="Target", value=f"{user.mention} (`{user.id}`)", inline=True)
+        autolog_embed.add_field(name="Moderator", value=f"{moderator.mention} (`{moderator.id}`)", inline=True)
+        autolog_embed.add_field(name="Reason", value=mod_reason, inline=False)
+        autolog_embed.set_thumbnail(url=user.display_avatar.url)
+        await AutoLogDispatcher.dispatch(self.bot, guild, "moderation", "unbans", autolog_embed)
+
+        return True, f"Unbanned {getattr(user, 'display_name', None) or user}.", {}
+
+    async def warn_member(
+        self,
+        guild: discord.Guild,
+        moderator: Union[discord.Member, discord.User],
+        member: discord.Member,
+        reason: Optional[str] = None,
+        *,
+        notify_user: bool = True,
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """Record a formal warning. info: notified (DM delivered)."""
+        mod_reason = reason or "No reason provided."
+        err = self._hierarchy_error(guild, moderator, member)
+        if err:
+            return False, err, {}
+
+        notified = False
+        if notify_user:
+            notified = await notify_moderated_user(target=member, guild=guild, action="Warned", reason=mod_reason)
+
+        db = self._db()
+        if db:
+            await db.add_mod_log(
+                guild_id=guild.id,
+                target_id=member.id,
+                moderator_id=moderator.id,
+                action_type="WARN",
+                reason=mod_reason,
+            )
+
+        deduplicator.mark_action(guild.id, member.id, "WARN")
+
+        autolog_embed = discord.Embed(title="Member Warned", color=COLOR_DEFAULT)
+        autolog_embed.add_field(name="Target", value=f"{member.mention} (`{member.id}`)", inline=True)
+        autolog_embed.add_field(name="Moderator", value=moderator.mention, inline=True)
+        autolog_embed.add_field(name="Reason", value=mod_reason, inline=False)
+        autolog_embed.set_thumbnail(url=member.display_avatar.url)
+        action_view = ModActionLogView(self.bot, guild.id, member.id, action_type="WARN")
+        await AutoLogDispatcher.dispatch(self.bot, guild, "moderation", "warns", autolog_embed, view=action_view)
+
+        return True, f"Warned {member.display_name}.", {"notified": notified}
+
+    async def set_slowmode(
+        self,
+        guild: Optional[discord.Guild],
+        moderator: Union[discord.Member, discord.User],
+        channel: discord.TextChannel,
+        seconds: Union[str, int],
+        *,
+        remove_after: Optional[str] = None,
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """Set a channel's slowmode ("30s", "5m", 90; 0 turns it off), optionally lifting it after ``remove_after``."""
+        label = f"{seconds}s" if isinstance(seconds, int) or str(seconds).strip().isdigit() else str(seconds)
+        delay = int(str(seconds).strip()) if str(seconds).strip().isdigit() else parse_duration_seconds(str(seconds))
+        if delay is None:
+            return False, "Invalid format for `seconds`. Use values like `30s`, `5m`, or `1h`.", {}
+        if not 0 <= delay <= 21600:
+            return False, "Must be between 0 and 21600 seconds (6 hours).", {}
+
+        remove_after_seconds = None
+        if remove_after is not None:
+            remove_after_seconds = parse_duration_seconds(remove_after)
+            if remove_after_seconds is None:
+                return False, "Invalid `remove_after` format. Use values like `30s`, `5m`, or `1h`.", {}
+
+        # Pre-mark deduplicator before Discord API call to prevent race condition with gateway event listener
+        if guild:
+            deduplicator.mark_action(guild.id, channel.id, "SLOWMODE")
+        try:
+            await channel.edit(
+                slowmode_delay=delay,
+                reason=f"Slowmode set by {moderator} ({moderator.id})",
+            )
+        except (discord.Forbidden, discord.HTTPException) as e:
+            if guild:
+                deduplicator.unmark_action(guild.id, channel.id, "SLOWMODE")
+            if isinstance(e, discord.Forbidden):
+                return False, f"I don't have permission to manage {channel.mention}.", {}
+            return False, f"Failed to set slowmode: {e}", {}
+
+        msg = (
+            f"Slowmode set to **{label}** in {channel.mention}."
+            if delay > 0
+            else f"Slowmode disabled in {channel.mention}."
+        )
+        if remove_after_seconds:
+            msg += f" Will be automatically removed in **{remove_after}**."
+
+        if guild:
+            autolog_embed = discord.Embed(title="Channel Slowmode Updated", color=COLOR_DEFAULT)
+            autolog_embed.add_field(name="Channel", value=channel.mention, inline=True)
+            autolog_embed.add_field(name="Moderator", value=moderator.mention, inline=True)
+            autolog_embed.add_field(name="New Delay", value=f"`{delay}s`" if delay > 0 else "`Disabled (0s)`", inline=True)
+            if remove_after:
+                autolog_embed.add_field(name="Auto-Removal In", value=f"`{remove_after}`", inline=True)
+            await AutoLogDispatcher.dispatch(self.bot, guild, "moderation", "slowmode", autolog_embed)
+
+        if remove_after_seconds:
+            async def _remove() -> None:
+                await asyncio.sleep(remove_after_seconds)
+                if guild:
+                    deduplicator.mark_action(guild.id, channel.id, "SLOWMODE")
+                try:
+                    await channel.edit(
+                        slowmode_delay=0,
+                        reason=f"Slowmode auto-removed (originally set by {moderator})",
+                    )
+                    await channel.send(f"Slowmode in {channel.mention} has been automatically removed.")
+                    if guild:
+                        auto_rm_embed = discord.Embed(
+                            title="Channel Slowmode Auto-Removed",
+                            description=f"Temporary slowmode duration expired in {channel.mention}. Delay reset to 0s.",
+                            color=COLOR_DEFAULT,
+                        )
+                        await AutoLogDispatcher.dispatch(self.bot, guild, "moderation", "slowmode", auto_rm_embed)
+                except (discord.Forbidden, discord.HTTPException):
+                    if guild:
+                        deduplicator.unmark_action(guild.id, channel.id, "SLOWMODE")
+
+            asyncio.create_task(_remove())
+
+        return True, msg, {"delay": delay}
+
+    @staticmethod
+    def nuke_blocker(guild: discord.Guild, channel: Any) -> Optional[str]:
+        """Why Dexel can't nuke ``channel`` (bot permissions, Community channels), or None."""
+        if not isinstance(channel, discord.TextChannel):
+            return "Target must be a server text channel."
+        if not guild.me.guild_permissions.manage_channels:
+            return "I do not have the `Manage Channels` permission required to clone and delete channels."
+        if not channel.permissions_for(guild.me).manage_channels:
+            return f"I do not have permission to manage {channel.mention}."
+        if channel in protected_channels(guild):
+            return (
+                f"Cannot nuke {channel.mention}: Discord requires this channel for Community servers (Rules / Updates). "
+                "Reassign the channel in Server Settings first before resetting it."
+            )
+        return None
+
+    async def nuke_channel(
+        self,
+        guild: discord.Guild,
+        moderator: discord.Member,
+        channel: discord.TextChannel,
+        reason: Optional[str] = None,
+        *,
+        preserve_pins: bool = False,
+    ) -> Tuple[bool, str, Optional[discord.TextChannel]]:
+        """Clone ``channel``, delete the original and move Dexel's references over. Returns the new channel."""
+        mod_reason = reason or "No reason provided."
+        blocker = self.nuke_blocker(guild, channel)
+        if blocker:
+            return False, blocker, None
+
+        # 1. Fetch pinned messages if preserve_pins is True
+        pinned_messages = []
+        if preserve_pins:
+            try:
+                pinned_messages = await channel.pins()
+            except (discord.Forbidden, discord.HTTPException):
+                pass
+
+        # 2. Record channel position & parameters
+        orig_name = channel.name
+        orig_position = channel.position
+        orig_id = channel.id
+        is_system_channel = bool(guild.system_channel and guild.system_channel.id == orig_id)
+
+        audit_reason = f"Channel Nuked by {moderator} ({moderator.id}): {mod_reason}"
+
+        # Pre-mark deduplicator before deletion to prevent race condition unbinding autolog or spamming logs
+        deduplicator.mark_action(guild.id, orig_id, "NUKE")
+
+        try:
+            # 3. Clone the channel
+            new_channel = await channel.clone(name=orig_name, reason=audit_reason)
+            deduplicator.mark_action(guild.id, new_channel.id, "NUKE_CREATE")
+
+            # Ensure position is preserved
+            try:
+                await new_channel.edit(position=orig_position, reason=audit_reason)
+            except (discord.Forbidden, discord.HTTPException):
+                pass
+
+            # 4. Delete the original channel
+            try:
+                await channel.delete(reason=audit_reason)
+            except (discord.Forbidden, discord.HTTPException) as e:
+                try:
+                    await new_channel.delete(reason="Cleanup: failed to delete original channel during nuke")
+                except Exception:
+                    pass
+                return False, f"Failed to delete original channel: {e}", None
+
+        except (discord.Forbidden, discord.HTTPException) as e:
+            return False, f"Failed to clone/nuke channel: {e}", None
+
+        # Restore system channel assignment if nuked channel was the system channel
+        if is_system_channel and guild.me.guild_permissions.manage_guild:
+            try:
+                await guild.edit(system_channel=new_channel, reason=f"Restored system channel after nuke by {moderator}")
+            except Exception as e:
+                logger.warning(f"Failed to restore system_channel in guild {guild.id}: {e}")
+
+        # 5. Repost pinned messages if requested
+        if preserve_pins and pinned_messages:
+            for pin_msg in reversed(pinned_messages[:50]):
+                try:
+                    if pin_msg.content:
+                        desc = pin_msg.content[:4000]
+                    elif pin_msg.embeds and (pin_msg.embeds[0].description or pin_msg.embeds[0].title):
+                        fe = pin_msg.embeds[0]
+                        desc = f"**{fe.title}**\n\n{fe.description or ''}"[:4000] if fe.title else (fe.description or "")[:4000]
+                    else:
+                        desc = "*No text content*"
+
+                    # Keeps the original creation date: the pinned message itself is destroyed by the nuke.
+                    embed = discord.Embed(
+                        description=desc,
+                        color=COLOR_DEFAULT,
+                        timestamp=pin_msg.created_at,
+                    )
+                    embed.set_author(
+                        name=f"Pinned Message by {pin_msg.author.display_name}",
+                        icon_url=pin_msg.author.display_avatar.url,
+                    )
+                    if pin_msg.attachments:
+                        embed.set_image(url=pin_msg.attachments[0].url)
+                    reposted = await new_channel.send(embed=embed)
+                    await reposted.pin(reason="Preserved pinned message from channel nuke")
+                    await asyncio.sleep(1.0)
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+
+        # 6. Post landing banner / embed in new channel
+        try:
+            embed = discord.Embed(
+                title="💣 Channel Nuked",
+                description=f"This channel was nuked and cleanly re-created by {moderator.mention}.",
+                color=COLOR_DEFAULT,
+            )
+            embed.add_field(name="Moderator", value=moderator.mention, inline=True)
+            embed.add_field(name="Action", value="Channel Reset (Nuke)", inline=True)
+            if preserve_pins:
+                embed.add_field(name="Pins Preserved", value=f"`{len(pinned_messages)}` message(s)", inline=True)
+            embed.add_field(name="Reason", value=mod_reason, inline=False)
+            embed.set_image(url="https://media.tenor.com/2s46zFz9NrwAAAAC/explosion-boom.gif")
+            await new_channel.send(embed=embed)
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+
+        # 7. Record in Database mod_logs and remap channel references
+        db = self._db()
+        if db:
+            await db.add_mod_log(
+                guild_id=guild.id,
+                target_id=new_channel.id,
+                moderator_id=moderator.id,
+                action_type="NUKE",
+                reason=mod_reason,
+            )
+            remapped = await db.remap_channel_id(guild.id, orig_id, new_channel.id)
+            if remapped:
+                if "autolog" in remapped:
+                    AutoLogDispatcher.invalidate_config_cache(guild.id)
+                if "starboard" in remapped:
+                    sb_cog = self.bot.get_cog("starboard")
+                    if sb_cog and hasattr(sb_cog, "invalidate_config_cache"):
+                        sb_cog.invalidate_config_cache(guild.id)
+                if "ai" in remapped:
+                    try:
+                        from utils.ai_cache import ai_cache
+                        ai_cache.invalidate_ai_config(guild.id)
+                    except Exception:
+                        pass
+                if "activity" in remapped:
+                    try:
+                        from utils.activity_cache import activity_cache
+                        if guild.id in activity_cache.guild_settings:
+                            activity_cache.guild_settings[guild.id]["dedicated_channel_id"] = new_channel.id
+                    except Exception:
+                        pass
+
+        # 8. Dispatch to AutoLog
+        autolog_embed = discord.Embed(title="Channel Nuked", color=COLOR_DEFAULT)
+        autolog_embed.add_field(name="Channel", value=f"{new_channel.mention} (`#{orig_name}`)", inline=True)
+        autolog_embed.add_field(name="Moderator", value=f"{moderator.mention} (`{moderator.id}`)", inline=True)
+        autolog_embed.add_field(name="Old Channel ID", value=f"`{orig_id}`", inline=True)
+        autolog_embed.add_field(name="New Channel ID", value=f"`{new_channel.id}`", inline=True)
+        if preserve_pins:
+            autolog_embed.add_field(name="Pins Preserved", value=f"`{len(pinned_messages)}`", inline=True)
+        autolog_embed.add_field(name="Reason", value=mod_reason, inline=False)
+        autolog_embed.set_thumbnail(url=moderator.display_avatar.url)
+        await AutoLogDispatcher.dispatch(self.bot, guild, "moderation", "channel_updates", autolog_embed)
+
+        return True, f"Nuked #{orig_name} and recreated it empty.", new_channel
+
+    async def get_mod_logs(
+        self,
+        guild: discord.Guild,
+        user_id: Optional[int] = None,
+        limit: int = 15,
+    ) -> Tuple[bool, str, List[Any]]:
+        """Newest mod-log rows for a user, or for the whole server when ``user_id`` is None."""
+        db = self._db()
+        if not db:
+            return False, "Database connection unavailable.", []
+        logs = await db.get_mod_logs(guild_id=guild.id, target_id=user_id, limit=limit)
+        return True, "", list(logs or [])
+
+    # ------------------------------------------------------------------------------------------ commands
+
     # --- BAN COMMAND ---
     @app_commands.command(name="ban", description="Ban a user from the server with optional tempban duration.")
     @command_cooldown(1, 2.0)
-    @app_commands.checks.has_permissions(ban_members=True)
+    @require_perm(MODULE, "ban")
     @require_bot_in_guild()
     @app_commands.describe(
         user="Target user or member (by mention or user ID)",
@@ -392,84 +999,19 @@ class Moderation(commands.Cog):
         await interaction.response.defer(ephemeral=silent)
 
         mod_reason = reason or "No reason provided."
-        delete_seconds = 0
-        if delete_message_history:
-            parsed_del = parse_duration_seconds(delete_message_history)
-            if parsed_del is None:
-                await interaction.followup.send(
-                    "Invalid `delete_message_history` format. Use values like `30m`, `2h`, `1d`, `7d`.",
-                    ephemeral=True,
-                )
-                return
-            if parsed_del > 604800:
-                await interaction.followup.send(
-                    "`delete_message_history` cannot exceed 7 days (7d).", ephemeral=True
-                )
-                return
-            delete_seconds = parsed_del
-
-        tempban_seconds = None
-        unban_at = None
-        if duration:
-            tempban_seconds = parse_duration_seconds(duration)
-            if tempban_seconds is None or tempban_seconds <= 0:
-                await interaction.followup.send(
-                    "Invalid `duration` format. Use values like `30m`, `2h`, `7d`.", ephemeral=True
-                )
-                return
-            unban_at = datetime.now(timezone.utc) + timedelta(seconds=tempban_seconds)
-
-        # Hierarchy check if member is in guild
-        member = interaction.guild.get_member(user.id)
-        if member and isinstance(interaction.user, discord.Member):
-            err = check_hierarchy(interaction.user, member, interaction.guild.me)
-            if err:
-                await interaction.followup.send(err, ephemeral=True)
-                return
-
-        dm_sent = False
-        if notify_user:
-            action_label = "Temporarily Banned" if duration else "Banned"
-            dm_sent = await notify_moderated_user(
-                target=user,
-                guild=interaction.guild,
-                action=action_label,
-                reason=mod_reason,
-                duration=duration,
-            )
-
-        try:
-            await interaction.guild.ban(
-                user,
-                reason=f"{mod_reason} (By {interaction.user})",
-                delete_message_seconds=delete_seconds,
-            )
-        except discord.Forbidden:
-            await interaction.followup.send("I do not have permissions to ban this user.", ephemeral=True)
+        ok, message, info = await self.ban_member(
+            interaction.guild,
+            interaction.user,
+            user,
+            reason,
+            delete_message_history=delete_message_history,
+            duration=duration,
+            notify_user=notify_user,
+        )
+        if not ok:
+            await interaction.followup.send(message, ephemeral=True)
             return
-        except discord.HTTPException as e:
-            await interaction.followup.send(f"Failed to ban user: {e}", ephemeral=True)
-            return
-
-        db = getattr(self.bot, "db_manager", None)
-        if db:
-            action_type = "TEMPBAN" if duration else "BAN"
-            await db.add_mod_log(
-                guild_id=interaction.guild.id,
-                target_id=user.id,
-                moderator_id=interaction.user.id,
-                action_type=action_type,
-                reason=mod_reason,
-                duration_seconds=tempban_seconds,
-            )
-            if duration and unban_at:
-                await db.add_temp_ban(
-                    guild_id=interaction.guild.id,
-                    user_id=user.id,
-                    unban_at=unban_at,
-                )
-
-        deduplicator.mark_action(interaction.guild.id, user.id, "BAN")
+        dm_sent = info["dm_sent"]
 
         # Response View for caller
         fields = [
@@ -494,33 +1036,13 @@ class Moderation(commands.Cog):
         )
         await interaction.followup.send(view=view, ephemeral=silent)
 
-        # Dispatch Rich Mod Action Card to AutoLog channel
-        autolog_embed = discord.Embed(
-            title=f"Member Banned {'(Temporary)' if duration else '(Permanent)'}",
-            color=COLOR_DEFAULT,
-        )
-        autolog_embed.set_author(name=f"{user} ({user.id})", icon_url=user.display_avatar.url)
-        autolog_embed.add_field(name="Target", value=f"{user.mention} (`{user.id}`)", inline=True)
-        autolog_embed.add_field(name="Moderator", value=f"{interaction.user.mention} (`{interaction.user.id}`)", inline=True)
-        if duration and unban_at:
-            autolog_embed.add_field(name="Duration", value=f"`{duration}` (Expires <t:{int(unban_at.timestamp())}:R>)", inline=True)
-        if delete_message_history:
-            autolog_embed.add_field(name="Purged Messages", value=f"`{delete_message_history}`", inline=True)
-        autolog_embed.add_field(name="DM Status", value="Sent" if dm_sent else ("Disabled" if not notify_user else "Blocked"), inline=True)
-        autolog_embed.add_field(name="Reason", value=mod_reason, inline=False)
-        autolog_embed.set_thumbnail(url=user.display_avatar.url)
-
-        action_view = ModActionLogView(self.bot, interaction.guild.id, user.id, action_type="TEMPBAN" if duration else "BAN")
-        await AutoLogDispatcher.dispatch(self.bot, interaction.guild, "moderation", "bans", autolog_embed, view=action_view)
-
     # --- KICK COMMAND ---
-    @app_commands.command(name="kick", description="Kick a member from the server with optional recent message purge.")
+    @app_commands.command(name="kick", description="Kick a member from the server.")
     @command_cooldown(1, 2.0)
-    @app_commands.checks.has_permissions(kick_members=True)
+    @require_perm(MODULE, "kick")
     @require_bot_in_guild()
     @app_commands.describe(
         user="Target member to kick",
-        delete_message_history="Time window of recent messages in this channel to purge (e.g. 30m, 1h)",
         reason="Reason for the kick",
         notify_user="Direct message the user before kicking (default: True)",
         silent="Only show the kick response to you (default: False)",
@@ -529,7 +1051,6 @@ class Moderation(commands.Cog):
         self,
         interaction: discord.Interaction,
         user: discord.Member,
-        delete_message_history: Optional[str] = None,
         reason: Optional[str] = None,
         notify_user: bool = True,
         silent: bool = False,
@@ -541,70 +1062,16 @@ class Moderation(commands.Cog):
         await interaction.response.defer(ephemeral=silent)
 
         mod_reason = reason or "No reason provided."
-
-        if isinstance(interaction.user, discord.Member):
-            err = check_hierarchy(interaction.user, user, interaction.guild.me)
-            if err:
-                await interaction.followup.send(err, ephemeral=True)
-                return
-
-        purged_count = 0
-        if delete_message_history and isinstance(interaction.channel, discord.TextChannel):
-            parsed_del = parse_duration_seconds(delete_message_history)
-            if parsed_del is None:
-                await interaction.followup.send(
-                    "Invalid `delete_message_history` format. Use values like `30m`, `2h`, `1d`.",
-                    ephemeral=True,
-                )
-                return
-            cutoff = datetime.now(timezone.utc) - timedelta(seconds=parsed_del)
-            to_delete = []
-            async for msg in interaction.channel.history(limit=100):
-                if msg.author.id == user.id and msg.created_at >= cutoff:
-                    to_delete.append(msg)
-            if to_delete:
-                try:
-                    await interaction.channel.delete_messages(to_delete)
-                    purged_count = len(to_delete)
-                except (discord.Forbidden, discord.HTTPException):
-                    pass
-
-        dm_sent = False
-        if notify_user:
-            dm_sent = await notify_moderated_user(
-                target=user,
-                guild=interaction.guild,
-                action="Kicked",
-                reason=mod_reason,
-            )
-
-        try:
-            await user.kick(reason=f"{mod_reason} (By {interaction.user})")
-        except discord.Forbidden:
-            await interaction.followup.send("I do not have permissions to kick this user.", ephemeral=True)
+        ok, message, info = await self.kick_member(interaction.guild, interaction.user, user, reason, notify_user=notify_user)
+        if not ok:
+            await interaction.followup.send(message, ephemeral=True)
             return
-        except discord.HTTPException as e:
-            await interaction.followup.send(f"Failed to kick user: {e}", ephemeral=True)
-            return
-
-        db = getattr(self.bot, "db_manager", None)
-        if db:
-            await db.add_mod_log(
-                guild_id=interaction.guild.id,
-                target_id=user.id,
-                moderator_id=interaction.user.id,
-                action_type="KICK",
-                reason=mod_reason,
-            )
-
-        deduplicator.mark_action(interaction.guild.id, user.id, "KICK")
+        dm_sent = info["dm_sent"]
 
         fields = [
             ("Target", f"{user.mention} (`{user.id}`)", True),
             ("Moderator", interaction.user.mention, True),
         ]
-        if delete_message_history:
-            fields.append(("Messages Purged", f"{purged_count} ({delete_message_history})", True))
         fields.append((
             "DM Notification",
             "Sent" if dm_sent else ("Disabled" if not notify_user else "Failed (Blocked)"),
@@ -620,27 +1087,10 @@ class Moderation(commands.Cog):
         )
         await interaction.followup.send(view=view, ephemeral=silent)
 
-        # Dispatch to AutoLog
-        autolog_embed = discord.Embed(
-            title="Member Kicked",
-            color=COLOR_DEFAULT,
-        )
-        autolog_embed.set_author(name=f"{user} ({user.id})", icon_url=user.display_avatar.url)
-        autolog_embed.add_field(name="Target", value=f"{user.mention} (`{user.id}`)", inline=True)
-        autolog_embed.add_field(name="Moderator", value=f"{interaction.user.mention} (`{interaction.user.id}`)", inline=True)
-        if delete_message_history:
-            autolog_embed.add_field(name="Purged Messages", value=f"`{purged_count}` ({delete_message_history})", inline=True)
-        autolog_embed.add_field(name="DM Status", value="Sent" if dm_sent else ("Disabled" if not notify_user else "Blocked"), inline=True)
-        autolog_embed.add_field(name="Reason", value=mod_reason, inline=False)
-        autolog_embed.set_thumbnail(url=user.display_avatar.url)
-
-        action_view = ModActionLogView(self.bot, interaction.guild.id, user.id, action_type="KICK")
-        await AutoLogDispatcher.dispatch(self.bot, interaction.guild, "moderation", "kicks", autolog_embed, view=action_view)
-
     # --- TIMEOUT COMMAND ---
     @app_commands.command(name="timeout", description="Timeout a member for a specified duration or remove timeout.")
     @command_cooldown(1, 2.0)
-    @app_commands.checks.has_permissions(moderate_members=True)
+    @require_perm(MODULE, "timeout")
     @require_bot_in_guild()
     @app_commands.describe(
         user="Target member to timeout",
@@ -665,139 +1115,45 @@ class Moderation(commands.Cog):
         await interaction.response.defer(ephemeral=silent)
 
         mod_reason = reason or "No reason provided."
-
-        if isinstance(interaction.user, discord.Member):
-            err = check_hierarchy(interaction.user, user, interaction.guild.me)
-            if err:
-                await interaction.followup.send(err, ephemeral=True)
-                return
-
-        # Lift timeout case
-        if duration.strip().lower() in ("0", "0s", "remove", "untimeout"):
-            try:
-                await user.timeout(None, reason=f"Timeout lifted by {interaction.user}: {mod_reason}")
-            except discord.Forbidden:
-                await interaction.followup.send("I do not have permissions to remove timeout.", ephemeral=True)
-                return
-
-            db = getattr(self.bot, "db_manager", None)
-            if db:
-                await db.add_mod_log(
-                    guild_id=interaction.guild.id,
-                    target_id=user.id,
-                    moderator_id=interaction.user.id,
-                    action_type="UNTIMEOUT",
-                    reason=mod_reason,
-                )
-
-            deduplicator.mark_action(interaction.guild.id, user.id, "UNTIMEOUT")
-
-            view = create_v2_card_view(
-                title="Timeout Removed",
-                fields=[
-                    ("Target", f"{user.mention} (`{user.id}`)", True),
-                    ("Moderator", interaction.user.mention, True),
-                    ("Reason", mod_reason, False),
-                ],
-                thumbnail_url=user.display_avatar.url,
-                accent_color=COLOR_DEFAULT,
-            )
-            await interaction.followup.send(view=view, ephemeral=silent)
-
-            # Dispatch to AutoLog
-            autolog_embed = discord.Embed(
-                title="Member Timeout Removed",
-                color=COLOR_DEFAULT,
-            )
-            autolog_embed.set_author(name=f"{user} ({user.id})", icon_url=user.display_avatar.url)
-            autolog_embed.add_field(name="Target", value=f"{user.mention} (`{user.id}`)", inline=True)
-            autolog_embed.add_field(name="Moderator", value=f"{interaction.user.mention} (`{interaction.user.id}`)", inline=True)
-            autolog_embed.add_field(name="Reason", value=mod_reason, inline=False)
-            autolog_embed.set_thumbnail(url=user.display_avatar.url)
-            await AutoLogDispatcher.dispatch(self.bot, interaction.guild, "moderation", "timeouts", autolog_embed)
+        ok, message, info = await self.timeout_member(
+            interaction.guild, interaction.user, user, duration, reason, notify_user=notify_user
+        )
+        if not ok:
+            await interaction.followup.send(message, ephemeral=True)
             return
 
-        # Apply timeout case
-        seconds = parse_duration_seconds(duration)
-        if seconds is None or seconds <= 0:
-            await interaction.followup.send(
-                "Invalid `duration` format. Use values like `5m`, `1h`, `1d`, `7d`, or `28d`.",
-                ephemeral=True,
-            )
-            return
-
-        if seconds > 2419200:  # 28 days
-            await interaction.followup.send("Timeout duration cannot exceed 28 days.", ephemeral=True)
-            return
-
-        until = datetime.now(timezone.utc) + timedelta(seconds=seconds)
-
-        dm_sent = False
-        if notify_user:
-            dm_sent = await notify_moderated_user(
-                target=user,
-                guild=interaction.guild,
-                action="Timed Out",
-                reason=mod_reason,
-                duration=duration,
-            )
-
-        try:
-            await user.timeout(until, reason=f"{mod_reason} (By {interaction.user})")
-        except discord.Forbidden:
-            await interaction.followup.send("I do not have permissions to timeout this user.", ephemeral=True)
-            return
-        except discord.HTTPException as e:
-            await interaction.followup.send(f"Failed to timeout user: {e}", ephemeral=True)
-            return
-
-        db = getattr(self.bot, "db_manager", None)
-        if db:
-            await db.add_mod_log(
-                guild_id=interaction.guild.id,
-                target_id=user.id,
-                moderator_id=interaction.user.id,
-                action_type="TIMEOUT",
-                reason=mod_reason,
-                duration_seconds=seconds,
-            )
-
-        deduplicator.mark_action(interaction.guild.id, user.id, "TIMEOUT")
-
-        view = create_v2_card_view(
-            title="User Timed Out",
-            fields=[
+        if info.get("lifted"):
+            fields = [
+                ("Target", f"{user.mention} (`{user.id}`)", True),
+                ("Moderator", interaction.user.mention, True),
+                ("Reason", mod_reason, False),
+            ]
+            title = "Timeout Removed"
+        else:
+            dm_sent = info["dm_sent"]
+            fields = [
                 ("Target", f"{user.mention} (`{user.id}`)", True),
                 ("Moderator", interaction.user.mention, True),
                 ("Duration", duration, True),
                 ("DM Notification", "Sent" if dm_sent else ("Disabled" if not notify_user else "Failed (Blocked)"), True),
                 ("Reason", mod_reason, False),
-            ],
+            ]
+            title = "User Timed Out"
+
+        view = create_v2_card_view(
+            title=title,
+            fields=fields,
             thumbnail_url=user.display_avatar.url,
             accent_color=COLOR_DEFAULT,
         )
-        await interaction.followup.send(view=view, ephemeral=silent)
-
-        # Dispatch to AutoLog
-        autolog_embed = discord.Embed(
-            title="Member Timed Out",
-            color=COLOR_DEFAULT,
-        )
-        autolog_embed.set_author(name=f"{user} ({user.id})", icon_url=user.display_avatar.url)
-        autolog_embed.add_field(name="Target", value=f"{user.mention} (`{user.id}`)", inline=True)
-        autolog_embed.add_field(name="Moderator", value=f"{interaction.user.mention} (`{interaction.user.id}`)", inline=True)
-        autolog_embed.add_field(name="Duration", value=f"`{duration}` (Expires <t:{int(until.timestamp())}:R>)", inline=True)
-        autolog_embed.add_field(name="DM Status", value="Sent" if dm_sent else ("Disabled" if not notify_user else "Blocked"), inline=True)
-        autolog_embed.add_field(name="Reason", value=mod_reason, inline=False)
-        autolog_embed.set_thumbnail(url=user.display_avatar.url)
-
-        action_view = ModActionLogView(self.bot, interaction.guild.id, user.id, action_type="TIMEOUT")
-        await AutoLogDispatcher.dispatch(self.bot, interaction.guild, "moderation", "timeouts", autolog_embed, view=action_view)
+        sent_msg = await interaction.followup.send(view=view, ephemeral=silent)
+        if sent_msg:
+            interaction.extras["response_message"] = sent_msg
 
     # --- UNBAN COMMAND ---
     @app_commands.command(name="unban", description="Unban a user from the server.")
     @command_cooldown(1, 2.0)
-    @app_commands.checks.has_permissions(ban_members=True)
+    @require_perm(MODULE, "unban")
     @require_bot_in_guild()
     @app_commands.describe(
         user="Target user to unban (by mention or user ID)",
@@ -816,28 +1172,10 @@ class Moderation(commands.Cog):
         await interaction.response.defer()
 
         mod_reason = reason or "No reason provided."
-
-        try:
-            await interaction.guild.unban(user, reason=f"{mod_reason} (By {interaction.user})")
-        except discord.NotFound:
-            await interaction.followup.send("This user is not currently banned.", ephemeral=True)
+        ok, message, _ = await self.unban_user(interaction.guild, interaction.user, user, reason)
+        if not ok:
+            await interaction.followup.send(message, ephemeral=True)
             return
-        except discord.Forbidden:
-            await interaction.followup.send("I do not have permissions to unban users.", ephemeral=True)
-            return
-
-        db = getattr(self.bot, "db_manager", None)
-        if db:
-            await db.add_mod_log(
-                guild_id=interaction.guild.id,
-                target_id=user.id,
-                moderator_id=interaction.user.id,
-                action_type="UNBAN",
-                reason=mod_reason,
-            )
-            await db.remove_temp_ban(interaction.guild.id, user.id)
-
-        deduplicator.mark_action(interaction.guild.id, user.id, "UNBAN")
 
         view = create_v2_card_view(
             title="User Unbanned",
@@ -851,22 +1189,10 @@ class Moderation(commands.Cog):
         )
         await interaction.followup.send(view=view)
 
-        # Dispatch to AutoLog
-        autolog_embed = discord.Embed(
-            title="Member Unbanned",
-            color=COLOR_DEFAULT,
-        )
-        autolog_embed.set_author(name=f"{user} ({user.id})", icon_url=user.display_avatar.url)
-        autolog_embed.add_field(name="Target", value=f"{user.mention} (`{user.id}`)", inline=True)
-        autolog_embed.add_field(name="Moderator", value=f"{interaction.user.mention} (`{interaction.user.id}`)", inline=True)
-        autolog_embed.add_field(name="Reason", value=mod_reason, inline=False)
-        autolog_embed.set_thumbnail(url=user.display_avatar.url)
-        await AutoLogDispatcher.dispatch(self.bot, interaction.guild, "moderation", "unbans", autolog_embed)
-
     # --- UNTIMEOUT COMMAND ---
     @app_commands.command(name="untimeout", description="Remove timeout from a server member.")
     @command_cooldown(1, 2.0)
-    @app_commands.checks.has_permissions(moderate_members=True)
+    @require_perm(MODULE, "untimeout")
     @require_bot_in_guild()
     @app_commands.describe(
         user="Target member to remove timeout from",
@@ -885,29 +1211,10 @@ class Moderation(commands.Cog):
         await interaction.response.defer()
         mod_reason = reason or "No reason provided."
 
-        if isinstance(interaction.user, discord.Member):
-            err = check_hierarchy(interaction.user, user, interaction.guild.me)
-            if err:
-                await interaction.followup.send(err, ephemeral=True)
-                return
-
-        try:
-            await user.timeout(None, reason=f"Timeout lifted by {interaction.user}: {mod_reason}")
-        except discord.Forbidden:
-            await interaction.followup.send("I do not have permissions to remove timeouts.", ephemeral=True)
+        ok, message, _ = await self.untimeout_member(interaction.guild, interaction.user, user, reason)
+        if not ok:
+            await interaction.followup.send(message, ephemeral=True)
             return
-
-        db = getattr(self.bot, "db_manager", None)
-        if db:
-            await db.add_mod_log(
-                guild_id=interaction.guild.id,
-                target_id=user.id,
-                moderator_id=interaction.user.id,
-                action_type="UNTIMEOUT",
-                reason=mod_reason,
-            )
-
-        deduplicator.mark_action(interaction.guild.id, user.id, "UNTIMEOUT")
 
         view = create_v2_card_view(
             title="Timeout Removed",
@@ -921,22 +1228,10 @@ class Moderation(commands.Cog):
         )
         await interaction.followup.send(view=view)
 
-        # Dispatch to AutoLog
-        autolog_embed = discord.Embed(
-            title="Member Timeout Removed",
-            color=COLOR_DEFAULT,
-        )
-        autolog_embed.set_author(name=f"{user} ({user.id})", icon_url=user.display_avatar.url)
-        autolog_embed.add_field(name="Target", value=f"{user.mention} (`{user.id}`)", inline=True)
-        autolog_embed.add_field(name="Moderator", value=f"{interaction.user.mention} (`{interaction.user.id}`)", inline=True)
-        autolog_embed.add_field(name="Reason", value=mod_reason, inline=False)
-        autolog_embed.set_thumbnail(url=user.display_avatar.url)
-        await AutoLogDispatcher.dispatch(self.bot, interaction.guild, "moderation", "timeouts", autolog_embed)
-
     # --- SLOWMODE COMMAND (Consolidated into Moderation Cog) ---
     @app_commands.command(name="slowmode", description="Set or view channel slowmode delay")
     @command_cooldown(1, 2.0)
-    @app_commands.checks.has_permissions(manage_channels=True)
+    @require_perm(MODULE, "slowmode")
     @require_bot_in_guild()
     @app_commands.describe(
         seconds="Slowmode delay (e.g. 30s, 5m, 1h) or 0s to disable",
@@ -968,87 +1263,18 @@ class Moderation(commands.Cog):
             await interaction.followup.send(msg)
             return
 
-        delay = parse_duration_seconds(seconds)
-        if delay is None:
-            await interaction.followup.send(
-                "Invalid format for `seconds`. Use values like `30s`, `5m`, or `1h`.", ephemeral=True
-            )
-            return
-
-        if not 0 <= delay <= 21600:
-            await interaction.followup.send(
-                "Must be between 0 and 21600 seconds (6 hours).", ephemeral=True
-            )
-            return
-
-        remove_after_seconds = None
-        if remove_after is not None:
-            remove_after_seconds = parse_duration_seconds(remove_after)
-            if remove_after_seconds is None:
-                await interaction.followup.send(
-                    "Invalid `remove_after` format. Use values like `30s`, `5m`, or `1h`.", ephemeral=True
-                )
-                return
-
-        try:
-            await target.edit(
-                slowmode_delay=delay,
-                reason=f"Slowmode set by {interaction.user} ({interaction.user.id})",
-            )
-        except discord.Forbidden:
-            await interaction.followup.send(
-                f"I don't have permission to manage {target.mention}.", ephemeral=True
-            )
-            return
-
-        msg = (
-            f"Slowmode set to **{seconds}** in {target.mention}."
-            if delay > 0
-            else f"Slowmode disabled in {target.mention}."
+        ok, message, _ = await self.set_slowmode(
+            interaction.guild, interaction.user, target, seconds, remove_after=remove_after
         )
-        if remove_after_seconds:
-            msg += f" Will be automatically removed in **{remove_after}**."
-        await interaction.followup.send(msg)
-
-        # Dispatch to AutoLog
-        if interaction.guild:
-            autolog_embed = discord.Embed(
-                title="Channel Slowmode Updated",
-                color=COLOR_DEFAULT,
-            )
-            autolog_embed.add_field(name="Channel", value=target.mention, inline=True)
-            autolog_embed.add_field(name="Moderator", value=interaction.user.mention, inline=True)
-            autolog_embed.add_field(name="New Delay", value=f"`{delay}s`" if delay > 0 else "`Disabled (0s)`", inline=True)
-            if remove_after:
-                autolog_embed.add_field(name="Auto-Removal In", value=f"`{remove_after}`", inline=True)
-            await AutoLogDispatcher.dispatch(self.bot, interaction.guild, "moderation", "slowmode", autolog_embed)
-
-        # Auto-remove task
-        if remove_after_seconds:
-            async def _remove() -> None:
-                await asyncio.sleep(remove_after_seconds)
-                try:
-                    await target.edit(
-                        slowmode_delay=0,
-                        reason=f"Slowmode auto-removed (originally set by {interaction.user})",
-                    )
-                    await target.send(f"Slowmode in {target.mention} has been automatically removed.")
-                    if interaction.guild:
-                        auto_rm_embed = discord.Embed(
-                            title="Channel Slowmode Auto-Removed",
-                            description=f"Temporary slowmode duration expired in {target.mention}. Delay reset to 0s.",
-                            color=COLOR_DEFAULT,
-                        )
-                        await AutoLogDispatcher.dispatch(self.bot, interaction.guild, "moderation", "slowmode", auto_rm_embed)
-                except (discord.Forbidden, discord.HTTPException):
-                    pass
-
-            asyncio.create_task(_remove())
+        if not ok:
+            await interaction.followup.send(message, ephemeral=True)
+            return
+        await interaction.followup.send(message)
 
     # --- WARN COMMAND ---
     @app_commands.command(name="warn", description="Issue a formal warning to a server member.")
     @command_cooldown(1, 2.0)
-    @app_commands.checks.has_permissions(moderate_members=True)
+    @require_perm(MODULE, "warn")
     @require_bot_in_guild()
     @app_commands.describe(
         user="Target member to warn",
@@ -1071,42 +1297,17 @@ class Moderation(commands.Cog):
         await interaction.response.defer(ephemeral=silent)
         mod_reason = reason or "No reason provided."
 
-        if isinstance(interaction.user, discord.Member):
-            err = check_hierarchy(interaction.user, user, interaction.guild.me)
-            if err:
-                await interaction.followup.send(err, ephemeral=True)
-                return
+        ok, message, info = await self.warn_member(interaction.guild, interaction.user, user, reason, notify_user=notify_user)
+        if not ok:
+            await interaction.followup.send(message, ephemeral=True)
+            return
 
-        # DM notification
-        notified = False
-        if notify_user:
-            notified = await notify_moderated_user(
-                target=user,
-                guild=interaction.guild,
-                action="Warned",
-                reason=mod_reason,
-            )
-
-        # Database logging
-        db = getattr(self.bot, "db_manager", None)
-        if db:
-            await db.add_mod_log(
-                guild_id=interaction.guild.id,
-                target_id=user.id,
-                moderator_id=interaction.user.id,
-                action_type="WARN",
-                reason=mod_reason,
-            )
-
-        deduplicator.mark_action(interaction.guild.id, user.id, "WARN")
-
-        # Response view
         view = create_v2_card_view(
             title="Member Warned",
             fields=[
                 ("Target", f"{user.mention} (`{user.id}`)", True),
                 ("Moderator", interaction.user.mention, True),
-                ("DM Delivery", "Delivered" if notified else "Failed / Skipped", True),
+                ("DM Delivery", "Delivered" if info["notified"] else "Failed / Skipped", True),
                 ("Reason", mod_reason, False),
             ],
             thumbnail_url=user.display_avatar.url,
@@ -1114,23 +1315,10 @@ class Moderation(commands.Cog):
         )
         await interaction.followup.send(view=view, ephemeral=silent)
 
-        # AutoLog dispatching
-        autolog_embed = discord.Embed(
-            title="Member Warned",
-            color=COLOR_DEFAULT,
-        )
-        autolog_embed.add_field(name="Target", value=f"{user.mention} (`{user.id}`)", inline=True)
-        autolog_embed.add_field(name="Moderator", value=interaction.user.mention, inline=True)
-        autolog_embed.add_field(name="Reason", value=mod_reason, inline=False)
-        autolog_embed.set_thumbnail(url=user.display_avatar.url)
-
-        action_view = ModActionLogView(self.bot, interaction.guild.id, user.id, action_type="WARN")
-        await AutoLogDispatcher.dispatch(self.bot, interaction.guild, "moderation", "warns", autolog_embed, view=action_view)
-
     # --- NUKE COMMAND ---
     @app_commands.command(name="nuke", description="Clone and re-create a channel to completely wipe all messages.")
     @command_cooldown(1, 10.0)
-    @app_commands.checks.has_permissions(manage_channels=True)
+    @require_perm(MODULE, "nuke")
     @require_bot_in_guild()
     @app_commands.describe(
         channel="Target text channel to nuke (defaults to current channel)",
@@ -1167,8 +1355,8 @@ class Moderation(commands.Cog):
             return
 
         # Check moderator channel management permission in target channel specifically
-        user_perms = target.permissions_for(interaction.user)
-        if not user_perms.manage_channels:
+        allowed, _ = perm_check(interaction.user, MODULE, "commands", "nuke", channel=target)
+        if not allowed:
             await interaction.response.send_message(
                 f"You do not have permission to manage {target.mention}.",
                 ephemeral=True,
@@ -1183,12 +1371,22 @@ class Moderation(commands.Cog):
             )
             return
 
+        # Check Community protected channels that Discord prohibits deleting
+        if target in protected_channels(interaction.guild):
+            await interaction.response.send_message(
+                f"Cannot nuke {target.mention}: Discord requires this channel for Community servers (Rules / Updates). "
+                "Reassign the channel in Server Settings first before resetting it.",
+                ephemeral=True,
+            )
+            return
+
         confirm_view = NukeConfirmView(
             bot=self.bot,
             moderator=interaction.user,
             target_channel=target,
             reason=reason,
             preserve_pins=preserve_pins,
+            cog=self,
         )
         await interaction.response.send_message(
             view=confirm_view,
@@ -1202,7 +1400,7 @@ class Moderation(commands.Cog):
     # --- MODLOGS COMMAND ---
     @app_commands.command(name="modlogs", description="View moderation logs for a user or recent server actions.")
     @command_cooldown(1, 2.0)
-    @app_commands.checks.has_permissions(moderate_members=True)
+    @require_perm(MODULE, "modlogs")
     @require_bot_in_guild()
     @app_commands.describe(user="User to view moderation history for (optional)")
     async def modlogs(
@@ -1216,12 +1414,10 @@ class Moderation(commands.Cog):
 
         await interaction.response.defer()
 
-        db = getattr(self.bot, "db_manager", None)
-        if not db:
-            await interaction.followup.send("Database connection unavailable.", ephemeral=True)
+        ok, message, logs = await self.get_mod_logs(interaction.guild, user.id if user else None)
+        if not ok:
+            await interaction.followup.send(message, ephemeral=True)
             return
-
-        logs = await db.get_mod_logs(guild_id=interaction.guild.id, target_id=user.id if user else None)
 
         if not logs:
             desc = f"No moderation history found for {user.mention}." if user else "No recent moderation actions recorded for this server."
@@ -1247,15 +1443,30 @@ class Moderation(commands.Cog):
         }
 
         description_lines = []
+        current_len = 0
         for entry in logs:
             action_badge = badge_map.get(entry["action_type"], entry["action_type"])
             created_ts = int(entry["created_at"].timestamp())
             target_str = f"<@{entry['target_id']}>" if not user else ""
             mod_str = f"<@{entry['moderator_id']}>"
             reason_str = entry["reason"] or "No reason provided"
+            if interaction.guild_id:
+                try:
+                    from utils.censor import get_cached_censor_mode, censor_text
+                    c_mode = get_cached_censor_mode(interaction.guild_id)
+                    if c_mode != "off":
+                        reason_str = censor_text(reason_str, mode=c_mode)
+                except Exception:
+                    pass
+            if len(reason_str) > 150:
+                reason_str = reason_str[:147] + "..."
 
             line = f"**{action_badge}** {target_str} by {mod_str} (<t:{created_ts}:R>)\n{EMOJI_REPLY} *Reason:* {reason_str}"
+            if current_len + len(line) + 2 > 3800:
+                description_lines.append("... *Additional older logs truncated*")
+                break
             description_lines.append(line)
+            current_len += len(line) + 2
 
         view = create_v2_card_view(
             title=title,

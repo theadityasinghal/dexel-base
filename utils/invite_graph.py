@@ -1,14 +1,21 @@
 import io
+import os
 import re
 from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Tuple, Dict, Any
 
+os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
+
 import matplotlib
 matplotlib.use('Agg')
-import matplotlib.pyplot as plt
+from matplotlib.figure import Figure
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 import matplotlib.dates as mdates
 import matplotlib.ticker as ticker
 import discord
+
+MAX_GRAPH_DAYS: int = 1825  # 5 years max span
+MAX_GRAPH_HOURS: int = MAX_GRAPH_DAYS * 24
 
 
 def parse_graph_duration(duration_str: Optional[str]) -> Tuple[Optional[datetime], str, str]:
@@ -33,34 +40,34 @@ def parse_graph_duration(duration_str: Optional[str]) -> Tuple[Optional[datetime
     # Match hours
     h_match = re.match(r"^(\d+)\s*(?:h|hrs|hours?)$", clean)
     if h_match:
-        hrs = max(1, int(h_match.group(1)))
+        hrs = min(MAX_GRAPH_HOURS, max(1, int(h_match.group(1))))
         return now - timedelta(hours=hrs), f"{hrs} Hours", "hour"
 
     # Match days
     d_match = re.match(r"^(\d+)\s*(?:d|days?)$", clean)
     if d_match:
-        days = max(1, int(d_match.group(1)))
+        days = min(MAX_GRAPH_DAYS, max(1, int(d_match.group(1))))
         bucket = "hour" if days <= 7 else "day"
         return now - timedelta(days=days), f"{days} Days", bucket
 
     # Match weeks
     w_match = re.match(r"^(\d+)\s*(?:w|wks|weeks?)$", clean)
     if w_match:
-        wks = max(1, int(w_match.group(1)))
+        wks = min(MAX_GRAPH_DAYS // 7, max(1, int(w_match.group(1))))
         days = wks * 7
         return now - timedelta(days=days), f"{wks} Week{'s' if wks > 1 else ''}", "day"
 
     # Match months
     m_match = re.match(r"^(\d+)\s*(?:m|mo|mos|months?)$", clean)
     if m_match:
-        mos = max(1, int(m_match.group(1)))
+        mos = min(MAX_GRAPH_DAYS // 30, max(1, int(m_match.group(1))))
         days = mos * 30
         return now - timedelta(days=days), f"{mos} Month{'s' if mos > 1 else ''}", "day"
 
     # Match years
     y_match = re.match(r"^(\d+)\s*(?:y|yrs|years?)$", clean)
     if y_match:
-        yrs = max(1, int(y_match.group(1)))
+        yrs = min(5, max(1, int(y_match.group(1))))
         days = yrs * 365
         return now - timedelta(days=days), f"{yrs} Year{'s' if yrs > 1 else ''}", "day"
 
@@ -72,7 +79,7 @@ def parse_graph_duration(duration_str: Optional[str]) -> Tuple[Optional[datetime
     match = pattern.match(clean)
     if match and any(match.groups()):
         w, d, h = (int(g) if g else 0 for g in match.groups())
-        tot_hours = (w * 7 * 24) + (d * 24) + h
+        tot_hours = min(MAX_GRAPH_HOURS, (w * 7 * 24) + (d * 24) + h)
         if tot_hours > 0:
             bucket = "hour" if tot_hours <= 168 else "day"
             label_parts = []
@@ -88,7 +95,7 @@ def parse_graph_duration(duration_str: Optional[str]) -> Tuple[Optional[datetime
     return now - timedelta(days=30), "30 Days", "day"
 
 
-def _setup_custom_dark_theme(fig: plt.Figure, ax: plt.Axes) -> None:
+def _setup_custom_dark_theme(fig: Figure, ax: Any) -> None:
     """Apply Dexel Custom Black Theme styling to Matplotlib figure and axes."""
     bg_color = "#0e0e10"
     ax_bg = "#131316"
@@ -122,6 +129,7 @@ def generate_server_members_graph(
 ) -> io.BytesIO:
     """
     Generate a high-resolution custom black theme line graph of total server members over time.
+    Thread-safe implementation using standalone Figure and FigureCanvasAgg.
     """
     now = datetime.now(timezone.utc)
     start_time = since_dt if since_dt else (now - timedelta(days=30))
@@ -151,8 +159,10 @@ def generate_server_members_graph(
         time_points.append(now)
         member_points.append(guild.member_count)
 
-    # Create figure
-    fig, ax = plt.subplots(figsize=(10, 4.8), dpi=220)
+    # Create figure (thread-safe, decoupled from pyplot global state)
+    fig = Figure(figsize=(10, 4.8), dpi=220)
+    canvas = FigureCanvasAgg(fig)
+    ax = fig.add_subplot(1, 1, 1)
     _setup_custom_dark_theme(fig, ax)
 
     # Primary member count line (Blurple / Electric Blue)
@@ -160,6 +170,7 @@ def generate_server_members_graph(
     ax.plot(
         time_points,
         member_points,
+        drawstyle="steps-post",  # stored rows are changes: a count holds until the next one
         color=line_color,
         linewidth=2.4,
         solid_capstyle="round",
@@ -172,6 +183,7 @@ def generate_server_members_graph(
         time_points,
         member_points,
         min(member_points) - max(1, int(max(member_points) * 0.02)),
+        step="post",
         color=line_color,
         alpha=0.18,
         zorder=3,
@@ -217,7 +229,6 @@ def generate_server_members_graph(
     buf = io.BytesIO()
     fig.savefig(buf, format="png", bbox_inches="tight", facecolor=fig.get_facecolor(), dpi=220)
     buf.seek(0)
-    plt.close(fig)
 
     return buf
 
@@ -236,6 +247,7 @@ def generate_user_invites_graph(
     - Regular Invites (Solid Green)
     - Leaves (Dashed Red)
     - Fakes (Dotted Amber)
+    Thread-safe implementation using standalone Figure and FigureCanvasAgg.
     """
     now = datetime.now(timezone.utc)
     start_time = since_dt if since_dt else (now - timedelta(days=30))
@@ -247,10 +259,30 @@ def generate_user_invites_graph(
 
     time_buckets: List[datetime] = [start_time + (step_delta * i) for i in range(step_count + 1)]
 
-    # Cumulative series arrays
-    reg_series: List[int] = [0] * len(time_buckets)
-    fake_series: List[int] = [0] * len(time_buckets)
-    leave_series: List[int] = [0] * len(time_buckets)
+    # Compute baseline counts prior to start_time so cumulative graph starts at true baseline
+    if since_dt:
+        window_reg = len(join_records)
+        window_fake = sum(1 for r in join_records if r.get("is_fake"))
+        window_leaves = sum(
+            1 for r in join_records
+            if r.get("is_left") and (
+                not r.get("left_at") or (
+                    (r["left_at"] if getattr(r["left_at"], "tzinfo", None) else r["left_at"].replace(tzinfo=timezone.utc)) >= start_time
+                )
+            )
+        )
+        base_reg = max(0, user_stats.get("regular", 0) - window_reg)
+        base_fake = max(0, user_stats.get("fakes", 0) - window_fake)
+        base_leave = max(0, user_stats.get("leaves", 0) - window_leaves)
+    else:
+        base_reg = 0
+        base_fake = 0
+        base_leave = 0
+
+    # Cumulative series arrays initialized to baseline
+    reg_series: List[int] = [base_reg] * len(time_buckets)
+    fake_series: List[int] = [base_fake] * len(time_buckets)
+    leave_series: List[int] = [base_leave] * len(time_buckets)
     net_series: List[int] = [0] * len(time_buckets)
 
     # Process join and leave events
@@ -283,7 +315,10 @@ def generate_user_invites_graph(
         fake_series[-1] = user_stats["fakes"]
         net_series[-1] = user_stats["net"]
 
-    fig, ax = plt.subplots(figsize=(10, 4.8), dpi=220)
+    # Thread-safe figure creation
+    fig = Figure(figsize=(10, 4.8), dpi=220)
+    canvas = FigureCanvasAgg(fig)
+    ax = fig.add_subplot(1, 1, 1)
     _setup_custom_dark_theme(fig, ax)
 
     # Plot 4 distinct metric lines
@@ -372,6 +407,5 @@ def generate_user_invites_graph(
     buf = io.BytesIO()
     fig.savefig(buf, format="png", bbox_inches="tight", facecolor=fig.get_facecolor(), dpi=220)
     buf.seek(0)
-    plt.close(fig)
 
     return buf
