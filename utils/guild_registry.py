@@ -52,6 +52,8 @@ class GuildRegistry:
         self._cache: Dict[int, GuildState] = {}
         # Fixed pool of 64 locks to prevent unbounded memory growth under multi-guild load
         self._locks = [asyncio.Lock() for _ in range(64)]
+        # Bumped by invalidate(): a read that started before a write must not cache the old state after it.
+        self._generation = 0
 
     def _get_lock(self, guild_id: int) -> asyncio.Lock:
         return self._locks[guild_id % 64]
@@ -63,6 +65,7 @@ class GuildRegistry:
         """
         from utils.command_gate import CommandGate
 
+        self._generation += 1
         if guild_id is not None:
             self._cache.pop(guild_id, None)
         else:
@@ -91,6 +94,7 @@ class GuildRegistry:
                 from utils.db import DatabaseManager
                 db = DatabaseManager(self.bot.db_pool)
 
+            generation = self._generation
             try:
                 if db is None:
                     raise RuntimeError("database unavailable")
@@ -108,7 +112,8 @@ class GuildRegistry:
                 return state
 
             state = GuildState(guild_id=guild_id, config_gate=config_gate, cached_at=now)
-            self._cache[guild_id] = state
+            if generation == self._generation:
+                self._cache[guild_id] = state
             return state
 
     async def is_config_active(self, guild_id: Optional[int], module_name: str) -> bool:

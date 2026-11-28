@@ -143,6 +143,10 @@ class ServerInviteGraphView(discord.ui.View):
             pass
 
     async def btn_server_codes(self, interaction: discord.Interaction) -> None:
+        # Every invite code with its channel and creator is Manage Server information in Discord too.
+        if not perm_check(interaction.user, "invites", "components", "server_codes")[0]:
+            await interaction.response.send_message("You need **Manage Server** to see the server's invite codes.", ephemeral=True)
+            return
         await interaction.response.defer(ephemeral=True)
 
         if not self.guild.me or not self.guild.me.guild_permissions.manage_guild:

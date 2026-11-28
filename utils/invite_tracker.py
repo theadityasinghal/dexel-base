@@ -150,14 +150,15 @@ class InviteTracker:
                 await db.record_guild_member_count(guild.id, guild.member_count)
             return result
 
-        old_cache = self._cache.get(guild.id)
-        old_vanity = self._vanity_cache.get(guild.id, {})
-
         used_code: Optional[str] = None
         used_inviter_id: Optional[int] = None
         source_type = "unknown"
 
         async with self._get_guild_lock(guild.id):
+            # Read the snapshot inside the lock: a join that waited here must diff against the state left by the
+            # join before it, or both joins see the same increased invite.
+            old_cache = self._cache.get(guild.id)
+            old_vanity = self._vanity_cache.get(guild.id, {})
             # Cold cache handling: if guild cache is unprimed, prime it now and record unknown
             if old_cache is None:
                 await self.update_guild_cache(guild)

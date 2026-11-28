@@ -18,6 +18,10 @@ from utils.ui import ServerInstallationPromptView, COLOR_DEFAULT
 logger = logging.getLogger("dexel.errors")
 
 
+# CheckFailures that have their own message: never answered with "Server Installation Required".
+_NOT_INSTALL_ERRORS = (app_commands.CommandOnCooldown, GlobalRateLimited, AIRateLimited, PermissionDenied)
+
+
 def format_perms(perms: list[str]) -> str:
     """Format permission names into human-readable strings."""
     return ", ".join(p.replace("_", " ").title() for p in perms)
@@ -94,11 +98,11 @@ def setup_error_handler(bot: discord.Client) -> None:
                     "If you want to use this bot, add Dexel to your server using the button below."
                 )
             view = ServerInstallationPromptView(title=title, description=msg)
-        elif isinstance(error, app_commands.NoPrivateMessage) or (is_dm and isinstance(error, (app_commands.MissingPermissions, app_commands.BotMissingPermissions, app_commands.CheckFailure))):
+        elif isinstance(error, app_commands.NoPrivateMessage) or (is_dm and isinstance(error, (app_commands.MissingPermissions, app_commands.BotMissingPermissions, app_commands.CheckFailure)) and not isinstance(error, _NOT_INSTALL_ERRORS)):
             title = "Server Installation Required"
             msg = "This command cannot be used in Direct Messages. It requires Dexel to be added to a Discord server."
             view = ServerInstallationPromptView(title=title, description=msg)
-        elif is_unjoined and isinstance(error, (app_commands.MissingPermissions, app_commands.BotMissingPermissions, app_commands.CheckFailure)):
+        elif is_unjoined and isinstance(error, (app_commands.MissingPermissions, app_commands.BotMissingPermissions, app_commands.CheckFailure)) and not isinstance(error, _NOT_INSTALL_ERRORS):
             title = "Server Installation Required"
             msg = (
                 "This command requires **Dexel** to be added directly to this server (not just as a user app).\n\n"

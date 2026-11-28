@@ -224,12 +224,14 @@ class ModActionLogView(ModernV2LayoutView):
             badge = badge_map.get(entry["action_type"], entry["action_type"])
             created_ts = int(entry["created_at"].timestamp())
             mod_str = f"<@{entry['moderator_id']}>"
-            reason_str = entry["reason"] or "No reason provided"
+            reason_str = (entry["reason"] or "No reason provided").replace("\n", " ")
+            if len(reason_str) > 150:
+                reason_str = reason_str[:147] + "..."
             lines.append(f"**{badge}** by {mod_str} (<t:{created_ts}:R>)\n└ *Reason:* {reason_str}")
 
         view = create_v2_card_view(
             title=f"Moderation History: User {self.target_id}",
-            description="\n\n".join(lines),
+            description="\n\n".join(lines)[:3500],
             footer=f"Showing recent {len(logs)} records",
         )
         await interaction.followup.send(view=view, ephemeral=True)
@@ -386,9 +388,13 @@ class AutoLogDispatcher:
                 view.set_card_container(card_container)
                 final_view = view
             elif isinstance(view, ModernV2LayoutView):
+                # view.children is a copy, so build a new view with the card first, then the view's items.
+                final_view = ModernV2LayoutView(timeout=None)
                 if card_container:
-                    view.children.insert(0, card_container)
-                final_view = view
+                    final_view.add_item(card_container)
+                for child in list(view.children):
+                    view.remove_item(child)
+                    final_view.add_item(child)
             else:
                 final_view = ModernV2LayoutView(timeout=None)
                 if card_container:

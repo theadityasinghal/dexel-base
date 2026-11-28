@@ -41,10 +41,11 @@ class LLMHelper:
         else:
             self.client = None
 
-    async def get_embedding(self, text: str) -> Optional[List[float]]:
-        """Generates embedding vector for text using gemini-embedding-001 across pooled Google keys."""
+    async def get_embedding_with_model(self, text: str) -> Tuple[Optional[List[float]], Optional[str]]:
+        """(embedding vector, model that made it) for text, trying gemini-embedding-001 first across pooled
+        Google keys. Vectors from different models can't be compared, so callers store the model too."""
         if not text or not text.strip():
-            return None
+            return None, None
 
         clean_text = text.strip()[:2000]
         embed_models = ["gemini-embedding-001", "gemini-embedding-2", "text-embedding-004"]
@@ -58,12 +59,12 @@ class LLMHelper:
                     )
                     if res:
                         if hasattr(res, "embeddings") and res.embeddings:
-                            return list(res.embeddings[0].values)
+                            return list(res.embeddings[0].values), em_model
                         elif hasattr(res, "embedding") and hasattr(res.embedding, "values"):
-                            return list(res.embedding.values)
+                            return list(res.embedding.values), em_model
                 except Exception:
                     continue
-            return None
+            return None, None
 
         # Use pooled Google workers
         google_workers = [w for w in llm_pool.get_candidate_workers(providers=["google"], healthy_only=True)
@@ -80,17 +81,22 @@ class LLMHelper:
                     if res:
                         if hasattr(res, "embeddings") and res.embeddings:
                             llm_pool.mark_success(worker)
-                            return list(res.embeddings[0].values)
+                            return list(res.embeddings[0].values), em_model
                         elif hasattr(res, "embedding") and hasattr(res.embedding, "values"):
                             llm_pool.mark_success(worker)
-                            return list(res.embedding.values)
+                            return list(res.embedding.values), em_model
                 except Exception as e:
                     if is_rate_limit_or_overloaded_error(e):
                         llm_pool.mark_cooldown(worker, e)
                         break
                     continue
 
-        return None
+        return None, None
+
+    async def get_embedding(self, text: str) -> Optional[List[float]]:
+        """Embedding vector for text (see get_embedding_with_model)."""
+        emb, _model = await self.get_embedding_with_model(text)
+        return emb
 
     async def _attachment_to_part(self, attachment: discord.Attachment) -> Tuple[bytes, str]:
         img_bytes = await attachment.read()

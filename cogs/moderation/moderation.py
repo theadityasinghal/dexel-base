@@ -319,8 +319,9 @@ class Moderation(commands.Cog):
                     unbanned_successfully = True
                 except (discord.Forbidden, discord.HTTPException) as err:
                     deduplicator.unmark_action(guild_id, user_id, "UNBAN")
+                    # Keep the row: the next tick tries again (deleting it would make the ban permanent).
                     logger.warning(f"[Moderation] Could not auto-unban user {user_id} in guild {guild_id}: {err}")
-                    unbanned_successfully = True
+                    unbanned_successfully = False
 
                 if unbanned_successfully:
                     await db.remove_temp_ban(guild_id, user_id)
@@ -987,7 +988,7 @@ class Moderation(commands.Cog):
         interaction: discord.Interaction,
         user: discord.User,
         delete_message_history: Optional[str] = None,
-        reason: Optional[str] = None,
+        reason: Optional[app_commands.Range[str, 1, 512]] = None,
         duration: Optional[str] = None,
         notify_user: bool = True,
         silent: bool = False,
@@ -1051,7 +1052,7 @@ class Moderation(commands.Cog):
         self,
         interaction: discord.Interaction,
         user: discord.Member,
-        reason: Optional[str] = None,
+        reason: Optional[app_commands.Range[str, 1, 512]] = None,
         notify_user: bool = True,
         silent: bool = False,
     ) -> None:
@@ -1104,7 +1105,7 @@ class Moderation(commands.Cog):
         interaction: discord.Interaction,
         user: discord.Member,
         duration: str,
-        reason: Optional[str] = None,
+        reason: Optional[app_commands.Range[str, 1, 512]] = None,
         notify_user: bool = True,
         silent: bool = False,
     ) -> None:
@@ -1163,7 +1164,7 @@ class Moderation(commands.Cog):
         self,
         interaction: discord.Interaction,
         user: discord.User,
-        reason: Optional[str] = None,
+        reason: Optional[app_commands.Range[str, 1, 512]] = None,
     ) -> None:
         if not interaction.guild:
             await interaction.response.send_message("This command can only be used in a server.", ephemeral=True)
@@ -1202,7 +1203,7 @@ class Moderation(commands.Cog):
         self,
         interaction: discord.Interaction,
         user: discord.Member,
-        reason: Optional[str] = None,
+        reason: Optional[app_commands.Range[str, 1, 512]] = None,
     ) -> None:
         if not interaction.guild or not interaction.guild.me:
             await interaction.response.send_message("This command can only be used in a server.", ephemeral=True)
@@ -1286,7 +1287,7 @@ class Moderation(commands.Cog):
         self,
         interaction: discord.Interaction,
         user: discord.Member,
-        reason: Optional[str] = None,
+        reason: Optional[app_commands.Range[str, 1, 512]] = None,
         notify_user: bool = True,
         silent: bool = False,
     ) -> None:
@@ -1329,7 +1330,7 @@ class Moderation(commands.Cog):
         self,
         interaction: discord.Interaction,
         channel: Optional[discord.TextChannel] = None,
-        reason: Optional[str] = None,
+        reason: Optional[app_commands.Range[str, 1, 512]] = None,
         preserve_pins: bool = False,
     ) -> None:
         if not interaction.guild or not interaction.guild.me:

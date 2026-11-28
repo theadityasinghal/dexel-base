@@ -228,6 +228,7 @@ class CommandGate:
     _cache: Dict[int, Tuple[Dict[str, Any], Dict[str, Dict[str, Any]], float]] = {}
     CACHE_TTL: float = 600.0  # 10 minutes
     ERROR_RETRY_SECONDS: float = 5.0
+    _generation: int = 0  # bumped by invalidate(); a read that raced a write doesn't cache its old result
 
     # Fixed lock pool to prevent redundant database fetches without unbounded growth
     _locks: List[asyncio.Lock] = [asyncio.Lock() for _ in range(64)]
@@ -235,6 +236,7 @@ class CommandGate:
     @classmethod
     def invalidate(cls, guild_id: Optional[int] = None) -> None:
         """Invalidate the in-memory rules cache for a guild, or all guilds."""
+        cls._generation += 1
         if guild_id is not None:
             cls._cache.pop(guild_id, None)
         else:
@@ -272,6 +274,7 @@ class CommandGate:
                 from utils.db import DatabaseManager
                 db = DatabaseManager(bot.db_pool)
 
+            generation = cls._generation
             try:
                 if db is None:
                     raise RuntimeError("database unavailable")
@@ -286,7 +289,8 @@ class CommandGate:
 
             modules = res.get("modules", {})
             commands_rules = res.get("commands", {})
-            cls._cache[guild_id] = (modules, commands_rules, time.monotonic() + cls.CACHE_TTL)
+            if generation == cls._generation:
+                cls._cache[guild_id] = (modules, commands_rules, time.monotonic() + cls.CACHE_TTL)
             return modules, commands_rules
 
     @classmethod
@@ -470,6 +474,23 @@ async def send_gate_rejection(interaction: discord.Interaction, reason: str, tit
         logger.debug(f"Could not deliver command gate rejection: {send_err}")
 
 
+def blacklist_reason(interaction: discord.Interaction) -> Optional[str]:
+    """Why a blacklisted user or server may not use buttons, selects and forms (None when they may).
+
+    Slash commands get this from the tree check; components need it too, or a blacklisted user could keep
+    entering giveaways, opening tickets and driving panels."""
+    from config import config
+
+    limiter = getattr(interaction.client, "rate_limiter", None)
+    if limiter is None or interaction.user.id == config.OWNER_ID:
+        return None
+    if interaction.user.id in getattr(limiter, "blacklisted_users", {}):
+        return "You're blocked from using Dexel."
+    if interaction.guild_id and interaction.guild_id in getattr(limiter, "blacklisted_guilds", {}):
+        return "Dexel is blocked in this server."
+    return None
+
+
 _component_gate_installed = False
 
 
@@ -489,12 +510,20 @@ def install_component_gate() -> None:
     async def gated_scheduled_task(self, item, interaction):  # type: ignore[no-untyped-def]
         # Shared views (e.g. utils.ui.SetupWizardView) declare their module; others resolve by package.
         module = getattr(self, "gate_module", None) or module_for_class(type(self))
+        blocked = blacklist_reason(interaction)
+        if blocked:
+            try:
+                if not interaction.response.is_done():
+                    await interaction.response.send_message(blocked, ephemeral=True)
+            except Exception:
+                pass
+            return
         if module and interaction.guild_id:
             try:
                 allowed, reason = await CommandGate.check_component(interaction.client, interaction, module)
             except Exception as e:
                 logger.warning(f"Component gate check failed for {type(self).__name__}: {e}")
-                allowed, reason = True, None
+                allowed, reason = False, "This can't be checked right now. Try again in a moment."
             if not allowed:
                 await send_gate_rejection(interaction, reason or "This module is currently disabled in this server.")
                 return

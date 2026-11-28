@@ -231,9 +231,9 @@ class AddBlacklistModal(discord.ui.Modal, title="Add to Dexel Blacklist"):
         limiter = getattr(self.bot, "rate_limiter", None)
         if limiter:
             if target_type == "user":
-                limiter.blacklisted_users.add(target_id)
+                limiter.blacklisted_users[target_id] = reason
             else:
-                limiter.blacklisted_guilds.add(target_id)
+                limiter.blacklisted_guilds[target_id] = reason
 
         view = create_v2_card_view(
             title="🛡️ Target Added to Blacklist",
@@ -288,9 +288,9 @@ class RemoveBlacklistModal(discord.ui.Modal, title="Remove from Dexel Blacklist"
         limiter = getattr(self.bot, "rate_limiter", None)
         if limiter:
             if target_type == "user":
-                limiter.blacklisted_users.discard(target_id)
+                limiter.blacklisted_users.pop(target_id, None)
             else:
-                limiter.blacklisted_guilds.discard(target_id)
+                limiter.blacklisted_guilds.pop(target_id, None)
 
         if removed:
             view = create_v2_card_view(
@@ -464,7 +464,10 @@ class OwnerBlacklistView(ModernV2LayoutView):
             reason = row.get("reason", "No reason provided")
             created_ts = int(row["created_at"].timestamp()) if row.get("created_at") else int(time.time())
 
-            line = f"• `{t_id}` (<t:{created_ts}:R>): {reason}"
+            short_reason = str(reason).replace("\n", " ")
+            if len(short_reason) > 80:
+                short_reason = short_reason[:77] + "..."
+            line = f"• `{t_id}` (<t:{created_ts}:R>): {short_reason}"
             if t_type == "user":
                 users_list.append(line)
             else:

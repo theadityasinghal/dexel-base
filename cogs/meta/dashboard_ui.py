@@ -425,6 +425,10 @@ class SettingsPanel(_V2Panel):
         async def callback(interaction: discord.Interaction) -> None:
             await interaction.response.defer()
             channel = interaction.guild.get_channel_or_thread(select.values[0].id) if interaction.guild else None
+            perms = channel.permissions_for(interaction.user) if channel is not None and hasattr(channel, "permissions_for") else None
+            if not perms or not (perms.view_channel and perms.read_message_history):
+                await interaction.followup.send("You can't read that channel, so I can't import rules from it.", ephemeral=True)
+                return
             try:
                 parsed, _ = await fetch_and_parse_channel_rules(channel, limit=20)
             except Exception as e:

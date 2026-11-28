@@ -665,7 +665,7 @@ async def update_posted_panel(bot: commands.Bot, guild: discord.Guild, cfg: Dict
     message = channel.get_partial_message(int(cfg["panel_message_id"]))
     if not picture:
         try:
-            await message.edit(view=TicketPanelView(bot, cfg, stats, "tickets_panel.png"))
+            await message.edit(view=TicketPanelView(bot, cfg, stats, None))
             return True
         except discord.NotFound:
             return False
@@ -834,7 +834,20 @@ class Tickets(commands.GroupCog, name="ticket", description="Ticket system comma
         await asyncio.gather(*(add(m) for m in members))
 
     async def open_ticket(self, interaction: discord.Interaction, reason: str, topic: Optional[str] = None) -> Tuple[bool, str]:
-        """The modal's submit: number, private thread, the card, then the AI's first reply (or a staff ping)."""
+        """The modal's submit: number, private thread, the card, then the AI's first reply (or a staff ping).
+
+        One open at a time per member and server, so two quick submits can't both pass the max-open check."""
+        key = (interaction.guild_id or 0, interaction.user.id)
+        locks = self.__dict__.setdefault("_open_locks", {})
+        lock = locks.setdefault(key, asyncio.Lock())
+        try:
+            async with lock:
+                return await self._open_ticket(interaction, reason, topic)
+        finally:
+            if not lock.locked() and locks.get(key) is lock:
+                locks.pop(key, None)
+
+    async def _open_ticket(self, interaction: discord.Interaction, reason: str, topic: Optional[str] = None) -> Tuple[bool, str]:
         guild, member = interaction.guild, interaction.user
         if guild is None:
             await send_result(interaction, "Open tickets inside a server.", ok=False)
@@ -991,8 +1004,7 @@ class Tickets(commands.GroupCog, name="ticket", description="Ticket system comma
         message = channel.get_partial_message(int(ticket["card_message_id"]))
         try:
             if working:
-                name = f"ticket_{ticket_label(ticket)}_{ticket_state(ticket)}.png" if ticket.get("number") is not None else None
-                await message.edit(view=TicketCardView(self.bot, ticket, cfg, picture=name, working=working),
+                await message.edit(view=TicketCardView(self.bot, ticket, cfg, picture=None, working=working),
                                    allowed_mentions=NO_PINGS)
                 return
             view, files = await self.card(channel.guild, ticket, cfg)
@@ -1532,12 +1544,15 @@ class Tickets(commands.GroupCog, name="ticket", description="Ticket system comma
             await self.bot.db_manager.delete_ticket_db(channel.id)
 
     @commands.Cog.listener()
-    async def on_thread_delete(self, thread: discord.Thread) -> None:
-        """Clean up DB ticket state and history cache if ticket thread is deleted manually."""
-        self.ticket_histories.pop(thread.id, None)
+    async def on_raw_thread_delete(self, payload: discord.RawThreadDeleteEvent) -> None:
+        """Clean up DB ticket state when a ticket thread is deleted, cached or not (archived threads fall out of
+        the cache, and a stale "open" row would block the member from opening a new ticket)."""
+        self.ticket_histories.pop(payload.thread_id, None)
         if self.bot.db_manager:
-            await self.bot.db_manager.delete_ticket_db(thread.id)
-            self.schedule_panel_refresh(thread.guild)
+            await self.bot.db_manager.delete_ticket_db(payload.thread_id)
+            guild = self.bot.get_guild(payload.guild_id)
+            if guild:
+                self.schedule_panel_refresh(guild)
 
     @tasks.loop(minutes=1)
     async def auto_close_loop(self) -> None:
@@ -1545,37 +1560,51 @@ class Tickets(commands.GroupCog, name="ticket", description="Ticket system comma
         if not self.bot.db_manager:
             return
         try:
-            for rec in await self.bot.db_manager.get_inactive_tickets():
-                channel = self.bot.get_channel(rec["channel_id"])
-                if not channel:
-                    try:
-                        channel = await self.bot.fetch_channel(rec["channel_id"])
-                    except Exception:
-                        channel = None
-                if not isinstance(channel, (discord.TextChannel, discord.Thread)):
-                    self.ticket_histories.pop(rec["channel_id"], None)
-                    self.inactivity_warned.discard(rec["channel_id"])
-                    await self.bot.db_manager.delete_ticket_db(rec["channel_id"])
-                    continue
-                timeout = rec["auto_close_seconds"]
-                if not timeout or timeout <= 0:
-                    continue
-                if not await self.bot.guild_registry.is_config_active(rec["guild_id"], "tickets"):
-                    continue
-                elapsed = rec.get("elapsed_seconds") or 0
-                if elapsed >= timeout:
-                    self.inactivity_warned.discard(channel.id)
-                    await channel.send(view=notice_view(f"Closing: no replies for {format_duration_human(timeout)}.",
-                                                        "closed", T.TICKET_ACCENT["closed"]))
-                    await self.execute_ticket_close(channel, self.bot.user)
-                elif elapsed >= 0.7 * timeout and channel.id not in self.inactivity_warned:
-                    left = format_duration_human(max(0, int(timeout - elapsed)))
-                    await channel.send(view=notice_view(
-                        f"**Still need help?** This ticket closes in about {left} if no one replies. Send a message "
-                        "to keep it open.", "waiting", T.TICKET_ACCENT["called"], animated=True))
-                    self.inactivity_warned.add(channel.id)
+            rows = await self.bot.db_manager.get_inactive_tickets()
         except Exception as e:
-            logger.error(f"Error in ticket auto-close loop: {e}")
+            logger.error(f"Error loading tickets for auto-close: {e}")
+            return
+        for rec in rows:
+            # One ticket's failure never stops the others.
+            try:
+                await self._auto_close_one(rec)
+            except Exception as e:
+                logger.warning(f"Auto-close of ticket {rec.get('channel_id')} failed: {e}")
+
+    async def _auto_close_one(self, rec: Any) -> None:
+        channel = self.bot.get_channel(rec["channel_id"])
+        if not channel:
+            try:
+                channel = await self.bot.fetch_channel(rec["channel_id"])
+            except discord.NotFound:
+                channel = None
+            except Exception:
+                return  # Discord trouble: try again next minute, keep the ticket
+        if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+            self.ticket_histories.pop(rec["channel_id"], None)
+            self.inactivity_warned.discard(rec["channel_id"])
+            await self.bot.db_manager.delete_ticket_db(rec["channel_id"])
+            return
+        timeout = rec["auto_close_seconds"]
+        if not timeout or timeout <= 0:
+            return
+        if not await self.bot.guild_registry.is_config_active(rec["guild_id"], "tickets"):
+            return
+        elapsed = rec.get("elapsed_seconds") or 0
+        if elapsed >= timeout:
+            self.inactivity_warned.discard(channel.id)
+            try:
+                await channel.send(view=notice_view(f"Closing: no replies for {format_duration_human(timeout)}.",
+                                                    "closed", T.TICKET_ACCENT["closed"]))
+            except discord.HTTPException:
+                pass  # close it anyway
+            await self.execute_ticket_close(channel, self.bot.user)
+        elif elapsed >= 0.7 * timeout and channel.id not in self.inactivity_warned:
+            left = format_duration_human(max(0, int(timeout - elapsed)))
+            self.inactivity_warned.add(channel.id)
+            await channel.send(view=notice_view(
+                f"**Still need help?** This ticket closes in about {left} if no one replies. Send a message "
+                "to keep it open.", "waiting", T.TICKET_ACCENT["called"], animated=True))
 
     @auto_close_loop.before_loop
     async def before_auto_close(self) -> None:

@@ -65,8 +65,18 @@ class PrivacyMixin:
             """,
             user_id,
         )
-        global_total = await self.pool.fetchval("SELECT COALESCE(SUM(total_commands), 0) FROM user_command_stats")
-        return int(user_total or 0), int(global_total or 0)
+        # The bot-wide total is a full-table SUM, so it is refreshed at most every 5 minutes and counted up locally.
+        import time as _time
+
+        cached = getattr(self, "_global_commands_cache", None)
+        now = _time.monotonic()
+        if cached is None or now - cached[1] > 300:
+            total = await self.pool.fetchval("SELECT COALESCE(SUM(total_commands), 0) FROM user_command_stats")
+            cached = [int(total or 0), now]
+        else:
+            cached[0] += 1
+        self._global_commands_cache = cached
+        return int(user_total or 0), cached[0]
 
     async def get_user_command_stats(self, user_id: int) -> int:
         """How many commands the user has run (0 when none)."""
@@ -114,6 +124,7 @@ class PrivacyMixin:
         ("music_saved_playlists", "user_id"),
         ("music_playlists", "owner_id"),
         ("member_invites", "user_id"),
+        ("music_plays", "requested_by"),
     )
     # Never exported, even to their owner: stored secrets.
     EXPORT_HIDDEN_COLUMNS = {"encrypted_key"}

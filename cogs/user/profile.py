@@ -273,7 +273,8 @@ class ProfileView(ModernV2LayoutView):
             if len(display_doc) > 3500:
                 display_doc = display_doc[:3500] + "\n\n*(Truncated to fit Discord)*"
 
-            container.add_item(discord.ui.TextDisplay(f"**AI Memory Profile**\n{display_doc}"))
+            if self.author_id == self.member.id:
+                container.add_item(discord.ui.TextDisplay(f"**AI Memory Profile**\n{display_doc}"))
 
             # Only profile owner viewing their own profile can edit bio & AI memory
             if self.author_id == self.member.id:
@@ -542,11 +543,13 @@ class ProfileView(ModernV2LayoutView):
                 if fetched_about:
                     about_me = fetched_about
 
-                fetched_memory = await db.get_user_memory(self.member.id)
+                # The AI memory and AI usage are private: only shown to the member themselves.
+                is_self = self.author_id == self.member.id
+                fetched_memory = await db.get_user_memory(self.member.id) if is_self else None
                 if fetched_memory:
                     user_memory = fetched_memory
 
-                if hasattr(db, "get_daily_token_usage") and not self.member.bot:
+                if is_self and hasattr(db, "get_daily_token_usage") and not self.member.bot:
                     token_info = await db.get_daily_token_usage(self.member.id)
                     t_used = token_info.get("tokens_used", 0)
                     t_max = token_info.get("max_limit", 500000)

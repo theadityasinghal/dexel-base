@@ -105,8 +105,9 @@ class Dexel(commands.Bot):
         await self.guild_registry.warm()
 
     async def _connect_database(self, db_url: str) -> None:
-        """Open the pool, create the tables and warm the caches that read from the database."""
-        self.db_pool = await asyncpg.create_pool(
+        """Open the pool, create the tables and load what reads from the database. The pool is only published
+        once all of that worked, so the reconnect supervisor never mistakes a half-set-up pool for a healthy one."""
+        pool = await asyncpg.create_pool(
             db_url,
             ssl=database_ssl_mode(db_url),
             statement_cache_size=0,
@@ -116,9 +117,15 @@ class Dexel(commands.Bot):
             min_size=1,
             max_size=10,
         )
-        self.db_manager = DatabaseManager(self.db_pool)
-        self.db_manager.bot = self
-        await self.db_manager.create_tables()
+        try:
+            manager = DatabaseManager(pool)
+            manager.bot = self
+            await manager.create_tables()
+        except BaseException:
+            await pool.close()
+            raise
+        self.db_pool = pool
+        self.db_manager = manager
         await self.rate_limiter.load_blacklists()
         try:
             await self._warm_gate_caches()

@@ -308,6 +308,12 @@ class Giveaway(commands.GroupCog, name="giveaway", description="Run giveaways in
 
     async def _component_gate(self, interaction: discord.Interaction, key: str) -> bool:
         """DynamicItems skip the view gate, so run commandGate, configGate and permissions here."""
+        from utils.command_gate import blacklist_reason
+
+        blocked = blacklist_reason(interaction)
+        if blocked:
+            await send_result(interaction, blocked, ok=False)
+            return False
         if interaction.guild_id is None:
             return True
         allowed, reason = await CommandGate.check_component(self.bot, interaction, MODULE)
@@ -1079,8 +1085,15 @@ class Giveaway(commands.GroupCog, name="giveaway", description="Run giveaways in
 
     async def handle_manage(self, interaction: discord.Interaction, gid: int) -> None:
         """The gear button on a giveaway card."""
+        from utils.command_gate import blacklist_reason
+
+        if blacklist_reason(interaction):
+            return await send_result(interaction, blacklist_reason(interaction), ok=False)
         if interaction.guild_id is not None:
             allowed, reason = await CommandGate.check_component(self.bot, interaction, MODULE)
+            if allowed and getattr(self.bot, "guild_registry", None) and \
+                    not await self.bot.guild_registry.is_config_active(interaction.guild_id, MODULE):
+                allowed, reason = False, "Giveaways are turned off in this server."
             if not allowed:
                 return await send_result(interaction, reason or "Giveaways are turned off here.", ok=False)
         await self.open_manage_panel(interaction, gid)
@@ -1088,8 +1101,15 @@ class Giveaway(commands.GroupCog, name="giveaway", description="Run giveaways in
     async def handle_reroll_button(self, interaction: discord.Interaction, gid: int) -> None:
         """Reroll on a winners card: the same panel as /giveaway reroll."""
         await _ack(interaction)
+        from utils.command_gate import blacklist_reason
+
+        if blacklist_reason(interaction):
+            return await send_result(interaction, blacklist_reason(interaction), ok=False)
         if interaction.guild_id is not None:
             allowed, reason = await CommandGate.check_component(self.bot, interaction, MODULE)
+            if allowed and getattr(self.bot, "guild_registry", None) and \
+                    not await self.bot.guild_registry.is_config_active(interaction.guild_id, MODULE):
+                allowed, reason = False, "Giveaways are turned off in this server."
             if not allowed:
                 return await send_result(interaction, reason or "Giveaways are turned off here.", ok=False)
         gaw = await self._load_managed(interaction, gid, "giveaway reroll")

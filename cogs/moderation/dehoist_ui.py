@@ -297,7 +297,7 @@ class DehoistSetupPanel(SetupPanel):
                 b["index"] = i
                 ok, _msg, _old, _new = await dehoist_one(
                     self.bot, self.guild, member, user, self.cfg, custom_nick=new_nick, log=False,
-                    moderator_hierarchy=False, reason=f"Batch dehoist by {user} ({user.id})",
+                    moderator_hierarchy=True, reason=f"Batch dehoist by {user} ({user.id})",
                 )
                 b["renamed" if ok else "failed"] += 1
                 await asyncio.sleep(RENAME_DELAY)

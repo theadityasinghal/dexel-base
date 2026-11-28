@@ -262,39 +262,6 @@ class ActivityMixin:
             enabled,
         )
 
-    # --- User Email Subscribers & Preferences ---
-    async def record_user_subscriber(self, user_id: int, email: str, marketing_opt_in: bool = True) -> None:
-        """Record or update a user email subscriber and their marketing preferences."""
-        await self.pool.execute(
-            """
-            INSERT INTO user_subscribers (user_id, email, marketing_opt_in, subscribed_at, updated_at)
-            VALUES ($1, $2, $3, NOW(), NOW())
-            ON CONFLICT (user_id) DO UPDATE SET
-                email = EXCLUDED.email,
-                marketing_opt_in = EXCLUDED.marketing_opt_in,
-                updated_at = NOW();
-            """,
-            user_id,
-            email,
-            marketing_opt_in,
-        )
-
-    async def get_user_subscriber(self, user_id: int) -> Optional[Dict[str, Any]]:
-        """Fetch subscriber details for a given user ID."""
-        row = await self.pool.fetchrow(
-            "SELECT user_id, email, marketing_opt_in, subscribed_at, updated_at FROM user_subscribers WHERE user_id = $1;",
-            user_id,
-        )
-        if not row:
-            return None
-        return {
-            "user_id": str(row["user_id"]),
-            "email": row["email"],
-            "marketing_opt_in": bool(row["marketing_opt_in"]),
-            "subscribed_at": row["subscribed_at"].isoformat() if row["subscribed_at"] else None,
-            "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
-        }
-
     async def add_activity_multiplier(self, guild_id: int, target_id: int, mult_type: str, multiplier: float) -> None:
         # Server-wide multipliers (base / text / voice) have no target: always stored as target 0, so the primary key
         # keeps exactly one row per type (two different ids used to create two rows that flipped after a restart).

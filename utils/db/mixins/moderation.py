@@ -285,14 +285,15 @@ class ModerationMixin:
         except Exception as e:
             logger.warning(f"[DB Remap] guild_activity_settings failed for guild {guild_id}: {e}")
 
-        # 8. ticket_configs (panel_channel_id, log_channel_id)
+        # 8. ticket_configs (panel, log and ticket channels)
         try:
             res = await self.pool.execute(
                 """
                 UPDATE ticket_configs
                 SET panel_channel_id = CASE WHEN panel_channel_id = $1 THEN $2 ELSE panel_channel_id END,
-                    log_channel_id = CASE WHEN log_channel_id = $1 THEN $2 ELSE log_channel_id END
-                WHERE guild_id = $3 AND (panel_channel_id = $1 OR log_channel_id = $1)
+                    log_channel_id = CASE WHEN log_channel_id = $1 THEN $2 ELSE log_channel_id END,
+                    ticket_channel_id = CASE WHEN ticket_channel_id = $1 THEN $2 ELSE ticket_channel_id END
+                WHERE guild_id = $3 AND (panel_channel_id = $1 OR log_channel_id = $1 OR ticket_channel_id = $1)
                 """,
                 old_channel_id,
                 new_channel_id,
@@ -316,18 +317,6 @@ class ModerationMixin:
         except Exception as e:
             logger.warning(f"[DB Remap] feed_subscriptions failed for guild {guild_id}: {e}")
 
-        # 10. sticky_messages (channel_id)
-        try:
-            res = await self.pool.execute(
-                "UPDATE sticky_messages SET channel_id = $1, last_message_id = NULL WHERE guild_id = $2 AND channel_id = $3",
-                new_channel_id,
-                guild_id,
-                old_channel_id,
-            )
-            if "UPDATE 1" in res:
-                remapped["sticky"] = True
-        except Exception as e:
-            logger.warning(f"[DB Remap] sticky_messages failed for guild {guild_id}: {e}")
 
         return remapped
 

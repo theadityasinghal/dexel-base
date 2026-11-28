@@ -711,7 +711,7 @@ class Activity(commands.GroupCog, name="activity", description="Dexel Activity T
                                         can_send_ded = ded_chan.permissions_for(guild.me).send_messages
 
                                     if ded_chan and hasattr(ded_chan, "send") and can_send_ded:
-                                        safe_mentions = discord.AllowedMentions(roles=False, users=True, everyone=False)
+                                        safe_mentions = discord.AllowedMentions(roles=False, users=[member], everyone=False)
                                         if card_bytes:
                                             try:
                                                 chan_file = discord.File(io.BytesIO(card_bytes), filename="levelup.png")
@@ -744,7 +744,7 @@ class Activity(commands.GroupCog, name="activity", description="Dexel Activity T
                                     and can_send_trig
                                     and not is_same_as_ded
                                 ):
-                                    safe_mentions = discord.AllowedMentions(roles=False, users=True, everyone=False)
+                                    safe_mentions = discord.AllowedMentions(roles=False, users=[member], everyone=False)
                                     if card_bytes:
                                         try:
                                             cur_file = discord.File(io.BytesIO(card_bytes), filename="levelup.png")

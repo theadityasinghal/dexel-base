@@ -9,6 +9,7 @@ SCHEMA_SQL = """
                 tools_web_search BOOLEAN DEFAULT TRUE,
                 tools_admin BOOLEAN DEFAULT TRUE,
                 tools_moderation BOOLEAN DEFAULT TRUE,
+                tools_economy BOOLEAN DEFAULT TRUE,
                 tools_external BOOLEAN DEFAULT TRUE,
                 vision_enabled BOOLEAN DEFAULT TRUE,
                 audio_enabled BOOLEAN DEFAULT TRUE,
@@ -51,6 +52,21 @@ SCHEMA_SQL = """
                 user_id BIGINT PRIMARY KEY,
                 active_provider_slot INT DEFAULT NULL,
                 updated_at TIMESTAMPTZ DEFAULT NOW()
+            );
+
+            -- Tokens spent with members' and servers' own API keys, per provider, model and day (/ai usage).
+            CREATE TABLE IF NOT EXISTS provider_telemetry (
+                entity_type VARCHAR(10) NOT NULL,
+                entity_id BIGINT NOT NULL,
+                provider_type VARCHAR(32) NOT NULL,
+                model VARCHAR(128) NOT NULL,
+                prompt_tokens BIGINT NOT NULL DEFAULT 0,
+                completion_tokens BIGINT NOT NULL DEFAULT 0,
+                total_tokens BIGINT NOT NULL DEFAULT 0,
+                request_count INT NOT NULL DEFAULT 0,
+                usage_date DATE NOT NULL DEFAULT CURRENT_DATE,
+                last_used_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (entity_type, entity_id, provider_type, model, usage_date)
             );
 
             CREATE TABLE IF NOT EXISTS user_token_usage (

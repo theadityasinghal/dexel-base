@@ -51,4 +51,4 @@ class DatabaseManager(
 
     async def create_tables(self) -> None:
         """Create the tables every subsystem needs if they do not exist yet (idempotent)."""
-        await self.pool.execute(SCHEMA_SQL)
+        await self.pool.execute(SCHEMA_SQL, timeout=120)  # first run creates every table: allow it time

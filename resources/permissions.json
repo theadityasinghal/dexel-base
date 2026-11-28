@@ -291,6 +291,12 @@
         "invites setup": "manager",
         "invites view": "everyone",
         "invites leaderboard": "everyone"
+      },
+      "components": {
+        "server_codes": {
+          "level": "manager",
+          "note": "See every invite code, its channel and creator."
+        }
       }
     },
     "feeds": {
