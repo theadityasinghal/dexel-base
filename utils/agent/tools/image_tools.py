@@ -11,6 +11,7 @@ from config import config
 from utils.agent.registry import registry
 from utils.agent.context import ToolContext
 from utils.ui import COLOR_DEFAULT
+from utils.ai_cache import ai_cache
 
 SUPPORTED_IMAGE_MODELS: Dict[str, Dict[str, Any]] = {
     "flux": {
@@ -188,7 +189,7 @@ class ImagineView(discord.ui.View):
             return
 
         if db:
-            await db.add_token_usage(interaction.user.id, token_cost)
+            ai_cache.record_token_consumption(db, interaction.user.id, token_cost)
 
         filename = f"imagine_{new_seed}.jpg"
         file = discord.File(io.BytesIO(img_bytes), filename=filename)
@@ -354,7 +355,7 @@ async def generate_image(
     # 3. Deduct/record token usage
     if ctx.db and hasattr(ctx.db, "add_token_usage"):
         try:
-            await ctx.db.add_token_usage(ctx.author_id, token_cost)
+            ai_cache.record_token_consumption(ctx.db, ctx.author_id, token_cost)
         except Exception:
             pass
 

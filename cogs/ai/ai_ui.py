@@ -8,7 +8,7 @@ from discord.ext import commands
 
 logger = logging.getLogger("dexel.ai_ui")
 
-from utils.crypto import encrypt_api_key, decrypt_api_key
+from utils.crypto import byok_enabled, decrypt_api_key, encrypt_api_key
 from utils.rules_helper import RulesManagementView
 from utils.ui import (
     EMOJI_REPLY,
@@ -250,6 +250,22 @@ class ProviderSlotConfigModal(discord.ui.Modal):
         model = self.model_input.value.strip() or DEFAULT_MODELS.get(p_type, "gpt-4o")
         base_url = self.base_url_input.value.strip() or DEFAULT_URLS.get(p_type)
 
+        if not byok_enabled():
+            await interaction.followup.send(
+                "Own API keys are turned off on this bot because the owner hasn't set `ENCRYPTION_KEY`.",
+                ephemeral=True,
+            )
+            return
+        if base_url:
+            from utils.network import check_url_safe
+
+            safe, _reason = await check_url_safe(base_url)
+            if not base_url.startswith("https://") or not safe:
+                await interaction.followup.send(
+                    "⚠️ The base URL must be a public `https://` address.", ephemeral=True
+                )
+                return
+
         raw_key = self.api_key_input.value.strip()
         if not raw_key and self.existing_data:
             encrypted_key = self.existing_data.get("encrypted_key", "")
@@ -310,7 +326,7 @@ async def run_ai_diagnostic_test(
     start_time = time.perf_counter()
     fields = []
 
-    bot_member = guild.me or guild.get_member(bot.user.id)
+    bot_member = guild.me or guild.get_member(bot.user.id)  # cache-ok: Dexel itself
     guild_perms = bot_member.guild_permissions if bot_member else None
 
     if not guild_perms:
@@ -1368,7 +1384,11 @@ class AIConfigDashboardView(ModernV2LayoutView):
 
                 results.append(f"✅ **Slot {p['slot_number']} ({p['label']})**: Validated live API connection to `{p['model']}`.")
             except Exception as e:
-                results.append(f"❌ **Slot {p['slot_number']} ({p['label']})**: Connection test failed - `{str(e)}`")
+                from utils.ai_error_ui import pick_line
+                from utils.ai_errors import classify
+
+                logger.info(f"Provider test failed for slot {p['slot_number']}: {e}")
+                results.append(f"❌ **Slot {p['slot_number']} ({p['label']})**: Connection test failed. {pick_line(classify(e))}")
 
         msg = "\n".join(results)
         await interaction.followup.send(f"### Provider Connection Test Results\n{msg}", ephemeral=True)

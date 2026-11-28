@@ -507,14 +507,17 @@ async def _fallback_fetch_webpage(clean_url: str, max_chars: int = 6000) -> Dict
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     }
+    from utils.network import UnsafeURLError, safe_get
+
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-            resp = await client.get(clean_url, headers=headers)
-            if resp.status_code != 200:
-                return {"error": f"Failed to fetch webpage. HTTP Status: {resp.status_code}"}
-            html_content = resp.text
-    except Exception as e:
-        return {"error": f"Connection to webpage failed: {str(e)}"}
+        status, body, _final_url, _ctype = await safe_get(clean_url, headers=headers, timeout=15.0, max_bytes=2_000_000)
+    except UnsafeURLError as e:
+        return {"error": f"That address can't be fetched: {e}"}
+    except Exception:
+        return {"error": "Connection to the webpage failed."}
+    if status != 200:
+        return {"error": f"Failed to fetch webpage. HTTP Status: {status}"}
+    html_content = body.decode("utf-8", errors="replace")
 
     # Strip script, style, nav, footer tags
     cleaned = re.sub(r"<(script|style|nav|footer|header|noscript)[^>]*>.*?</\1>", " ", html_content, flags=re.DOTALL | re.IGNORECASE)
@@ -568,6 +571,11 @@ async def fetch_webpage(
     clean_url = url.strip()
     if not clean_url.startswith(("http://", "https://")):
         return {"error": "Invalid URL. URL must start with http:// or https://"}
+    from utils.network import check_url_safe
+
+    safe, reason = await check_url_safe(clean_url)
+    if not safe:
+        return {"error": f"That address can't be fetched: {reason}"}
 
     clamped_chars = min(max(500, max_chars), 20000)
 

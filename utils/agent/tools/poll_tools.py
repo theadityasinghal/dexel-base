@@ -3,6 +3,7 @@ from typing import Dict, Any, List, Optional, Union
 import discord
 from utils.agent.registry import registry
 from utils.agent.context import ToolContext
+from utils.agent.tools.discord_tools import caller_cannot_read
 from utils.agent.tools.moderation_tools import BatchActionPlanView
 
 
@@ -58,6 +59,9 @@ async def create_channel_poll(
 
     target_channel_id = channel_id or ctx.channel_id
     channel = ctx.guild.get_channel(target_channel_id)
+    denied = caller_cannot_read(ctx, channel)
+    if denied:
+        return {"error": denied}
     if not channel or not hasattr(channel, "send"):
         return {"error": f"Channel with ID {target_channel_id} was not found or is not a text-based channel."}
 
@@ -150,6 +154,9 @@ async def end_channel_poll(
 
     target_channel_id = channel_id or ctx.channel_id
     channel = ctx.guild.get_channel(target_channel_id)
+    denied = caller_cannot_read(ctx, channel)
+    if denied:
+        return {"error": denied}
     if not channel or not hasattr(channel, "fetch_message"):
         return {"error": f"Channel with ID {target_channel_id} was not found."}
 
@@ -218,6 +225,9 @@ async def get_poll_details(
 
     target_channel_id = channel_id or ctx.channel_id
     channel = ctx.guild.get_channel(target_channel_id)
+    denied = caller_cannot_read(ctx, channel)
+    if denied:
+        return {"error": denied}
     if not channel or not hasattr(channel, "fetch_message"):
         return {"error": f"Channel with ID {target_channel_id} was not found."}
 

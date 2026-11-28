@@ -10,6 +10,7 @@ import hyperparams
 from utils.rate_limiter import ai_cooldown
 from utils.llm import LLMHelper, build_server_info_prompt
 from utils.ui import COLOR_DEFAULT, create_v2_card_view
+from utils.ai_cache import ai_cache
 
 VALID_MSG_TYPES = {discord.MessageType.default, discord.MessageType.reply}
 ROUGH_TOKEN_LIMIT = 60_000
@@ -132,7 +133,7 @@ class SummarizeCog(commands.Cog):
 
         response, tokens = await self.llm.askllm(prompt)
         if tokens > 0 and db:
-            await db.add_token_usage(interaction.user.id, tokens)
+            ai_cache.record_token_consumption(db, interaction.user.id, tokens)
 
         view = create_v2_card_view(
             title=f"Summary — Context around message by {message.author.display_name}",
@@ -214,7 +215,7 @@ class SummarizeCog(commands.Cog):
         prompt = f"{server_ctx}\n\n{base_prompt}" if server_ctx else base_prompt
         response, tokens = await self.llm.askllm(prompt)
         if tokens > 0 and hasattr(self.bot, "db_manager") and self.bot.db_manager:
-            await self.bot.db_manager.add_token_usage(interaction.user.id, tokens)
+            ai_cache.record_token_consumption(self.bot.db_manager, interaction.user.id, tokens)
 
         meta_parts = [f"{len(raw_messages)} messages"]
         if since:

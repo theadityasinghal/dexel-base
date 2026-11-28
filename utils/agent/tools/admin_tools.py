@@ -263,7 +263,10 @@ async def delete_role(ctx: ToolContext, role_id: Union[int, str], reason: Option
     if ctx.author != ctx.guild.owner and role >= getattr(ctx.author, "top_role", role):
         return {"error": f"Cannot delete role '{role.name}': It is higher than or equal to your highest role."}
 
-    member_count = len(role.members)
+    from utils.members import ensure_chunked
+
+    await ensure_chunked(ctx.guild)
+    member_count = len(role.members)  # cache-ok: after ensure_chunked
     mod_reason = reason or f"Role deletion requested via Dexel AI by {ctx.author.display_name}"
 
     async def _execute_delete_role():
@@ -591,6 +594,9 @@ async def get_role_info(ctx: ToolContext, role_id: Union[int, str]) -> Dict[str,
     if not role:
         return {"error": f"Role '{role_id}' was not found in this server."}
 
+    from utils.members import ensure_chunked
+
+    await ensure_chunked(ctx.guild)
     active_perms = get_permissions_list(role.permissions)
     return {
         "id": role.id,
@@ -599,7 +605,7 @@ async def get_role_info(ctx: ToolContext, role_id: Union[int, str]) -> Dict[str,
         "hoist": role.hoist,
         "mentionable": role.mentionable,
         "position": role.position,
-        "members_count": len(role.members),
+        "members_count": len(role.members),  # cache-ok: after ensure_chunked
         "is_managed": role.managed,
         "permissions": active_perms,
     }
@@ -619,6 +625,9 @@ async def list_server_roles(ctx: ToolContext) -> Dict[str, Any]:
     if not ctx.guild:
         return {"error": "Role listing is only available in servers."}
 
+    from utils.members import ensure_chunked
+
+    await ensure_chunked(ctx.guild)
     roles_data = []
     for r in sorted(ctx.guild.roles, key=lambda x: x.position, reverse=True):
         if r.is_default():
@@ -626,7 +635,7 @@ async def list_server_roles(ctx: ToolContext) -> Dict[str, Any]:
         roles_data.append({
             "id": r.id,
             "name": r.name,
-            "members_count": len(r.members),
+            "members_count": len(r.members),  # cache-ok: after ensure_chunked
             "color": str(r.color),
             "hoist": r.hoist,
             "mentionable": r.mentionable,
@@ -663,16 +672,19 @@ async def get_role_members(ctx: ToolContext, role_id: Union[int, str], limit: in
     if not role:
         return {"error": f"Role '{role_id}' was not found in this server."}
 
+    from utils.members import ensure_chunked
+
+    await ensure_chunked(ctx.guild)
     clamped_limit = min(max(1, limit), 50)
     members_list = [
         {"id": m.id, "display_name": m.display_name, "username": m.name}
-        for m in role.members[:clamped_limit]
+        for m in role.members[:clamped_limit]  # cache-ok: after ensure_chunked
     ]
 
     return {
         "role_name": role.name,
         "role_id": role.id,
-        "total_members": len(role.members),
+        "total_members": len(role.members),  # cache-ok: after ensure_chunked
         "members": members_list,
     }
 
@@ -1424,14 +1436,16 @@ async def create_custom_emoji(
         return {"error": f"Server has reached its maximum emoji limit ({ctx.guild.emoji_limit})."}
 
     # Fetch and validate image
+    from utils.network import UnsafeURLError, safe_get
+
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(image_url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
-                if resp.status != 200:
-                    return {"error": f"Failed to download image from URL (HTTP {resp.status})."}
-                img_bytes = await resp.read()
-    except Exception as e:
-        return {"error": f"Could not fetch emoji image from URL: {str(e)}"}
+        status, img_bytes, _, _ = await safe_get(image_url.strip(), timeout=8.0, max_bytes=256 * 1024 + 1)
+    except UnsafeURLError as e:
+        return {"error": f"That image address can't be fetched: {e}"}
+    except Exception:
+        return {"error": "Could not fetch the emoji image from that URL."}
+    if status != 200:
+        return {"error": f"Failed to download image from URL (HTTP {status})."}
 
     if len(img_bytes) > 256 * 1024:
         return {"error": f"Image file is too large ({len(img_bytes) // 1024}KB). Maximum allowed emoji size is 256KB."}

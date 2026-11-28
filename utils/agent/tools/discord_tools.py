@@ -4,6 +4,24 @@ import discord
 from config import config
 from utils.agent.registry import registry
 from utils.agent.context import ToolContext
+from utils.members import resolve_member
+
+
+def caller_cannot_read(ctx: ToolContext, channel: Any) -> Optional[str]:
+    """Why the member who asked can't read this channel (None when they can, or outside a server).
+
+    Tools read channels as Dexel, so without this check a member could pull messages from channels they
+    can't see. Applies to every tool that takes a channel_id."""
+    if not ctx.guild or channel is None or not hasattr(channel, "permissions_for"):
+        return None
+    if getattr(ctx.author, "id", None) and config.OWNER_ID and ctx.author.id == config.OWNER_ID:
+        return None
+    if not isinstance(ctx.author, discord.Member):
+        return "I can't check your access to that channel right now."
+    perms = channel.permissions_for(ctx.author)
+    if not (perms.view_channel and perms.read_message_history):
+        return "You can't read that channel, so I can't read it for you either."
+    return None
 
 
 async def resolve_guild_member(
@@ -22,13 +40,7 @@ async def resolve_guild_member(
 
     # 1. If integer ID
     if isinstance(user_id_or_name, int):
-        mem = guild.get_member(user_id_or_name)
-        if mem:
-            return mem
-        try:
-            return await guild.fetch_member(user_id_or_name)
-        except Exception:
-            return None
+        return await resolve_member(guild, user_id_or_name)
 
     # 2. If string
     s = str(user_id_or_name).strip()
@@ -36,14 +48,9 @@ async def resolve_guild_member(
     # Check if mention or raw digits
     clean_digits = re.sub(r"[<@!>]", "", s)
     if clean_digits.isdigit():
-        uid = int(clean_digits)
-        mem = guild.get_member(uid)
+        mem = await resolve_member(guild, int(clean_digits))
         if mem:
             return mem
-        try:
-            return await guild.fetch_member(uid)
-        except Exception:
-            pass
 
     # 3. Query Discord Gateway across both online & offline members
     clean_query = s.lstrip("@")
@@ -56,7 +63,7 @@ async def resolve_guild_member(
 
     # 4. Fallback search through cached members
     q_lower = clean_query.lower()
-    for m in guild.members:
+    for m in guild.members:  # cache-ok: last-resort name match after the gateway query
         if (
             m.name.lower() == q_lower
             or m.display_name.lower() == q_lower
@@ -231,7 +238,7 @@ async def get_server_overview(ctx: ToolContext) -> Dict[str, Any]:
         "server_name": guild.name,
         "server_id": guild.id,
         "owner_id": guild.owner_id,
-        "member_count": guild.member_count or len(guild.members),
+        "member_count": guild.member_count or len(guild.members),  # cache-ok: fallback count
         "text_channels": len(guild.text_channels),
         "voice_channels": len(guild.voice_channels),
         "roles_count": len(guild.roles),
@@ -271,13 +278,7 @@ async def search_server_members(ctx: ToolContext, query: str, limit: int = 5) ->
     # 1. If query is a user ID or mention, fetch directly
     clean_digits = re.sub(r"[<@!>]", "", str(query).strip())
     if clean_digits.isdigit():
-        uid = int(clean_digits)
-        mem = ctx.guild.get_member(uid)
-        if not mem:
-            try:
-                mem = await ctx.guild.fetch_member(uid)
-            except Exception:
-                mem = None
+        mem = await resolve_member(ctx.guild, int(clean_digits))
         if mem:
             return [{
                 "user_id": mem.id,
@@ -306,7 +307,7 @@ async def search_server_members(ctx: ToolContext, query: str, limit: int = 5) ->
 
     # 3. Search local cached members
     q_lower = clean_query.lower()
-    for member in ctx.guild.members:
+    for member in ctx.guild.members:  # cache-ok: extra matches after the gateway query
         if member.id in seen_ids:
             continue
         if (
@@ -456,6 +457,9 @@ async def search_channel_messages(
         channel = ctx.channel
     else:
         channel = ctx.guild.get_channel(target_channel_id)
+    denied = caller_cannot_read(ctx, channel)
+    if denied:
+        return {"error": denied}
 
     if not channel or not hasattr(channel, "history"):
         return {"error": f"Channel with ID {target_channel_id} was not found or is not a text channel."}
@@ -582,6 +586,9 @@ async def get_message_by_id(ctx: ToolContext, message_id: int, channel_id: Optio
         channel = ctx.channel
     else:
         channel = ctx.guild.get_channel(target_channel_id)
+    denied = caller_cannot_read(ctx, channel)
+    if denied:
+        return {"error": denied}
 
     if not channel or not hasattr(channel, "fetch_message"):
         return {"error": f"Channel with ID {target_channel_id} was not found or is not a text/DM channel."}
@@ -641,6 +648,7 @@ from utils.agent.tools.moderation_tools import BatchActionPlanView
         },
         "required": ["message_id", "new_content"],
     },
+    required_perm="manage_messages",
     category="discord",
     subagent="general",
 )
@@ -655,6 +663,9 @@ async def edit_bot_message(
         channel = ctx.channel
     else:
         channel = ctx.guild.get_channel(target_channel_id)
+    denied = caller_cannot_read(ctx, channel)
+    if denied:
+        return {"error": denied}
 
     if not channel or not hasattr(channel, "fetch_message"):
         return {"error": f"Channel ID {target_channel_id} was not found."}
@@ -718,6 +729,9 @@ async def add_message_reaction(
         channel = ctx.channel
     else:
         channel = ctx.guild.get_channel(target_channel_id)
+    denied = caller_cannot_read(ctx, channel)
+    if denied:
+        return {"error": denied}
 
     if not channel or not hasattr(channel, "fetch_message"):
         return {"error": f"Channel ID {target_channel_id} was not found."}
@@ -781,6 +795,9 @@ async def remove_message_reaction(
         channel = ctx.channel
     else:
         channel = ctx.guild.get_channel(target_channel_id)
+    denied = caller_cannot_read(ctx, channel)
+    if denied:
+        return {"error": denied}
 
     if not channel or not hasattr(channel, "fetch_message"):
         return {"error": f"Channel ID {target_channel_id} was not found."}
@@ -799,6 +816,12 @@ async def remove_message_reaction(
         if user_id:
             if ctx.guild and not ctx.guild.me.guild_permissions.manage_messages:
                 return {"error": "Dexel lacks 'Manage Messages' to remove another user's reaction."}
+            caller_perms = channel.permissions_for(ctx.author) if (ctx.guild and isinstance(ctx.author, discord.Member)) else None
+            is_owner = bool(config.OWNER_ID and ctx.author_id == config.OWNER_ID)
+            if ctx.guild and not is_owner and not (caller_perms and caller_perms.manage_messages):
+                resolved = await resolve_guild_member(ctx.guild, user_id)
+                if not resolved or resolved.id != ctx.author_id:
+                    return {"error": "You need 'Manage Messages' to remove someone else's reaction."}
             member = await resolve_guild_member(ctx.guild, user_id)
             if not member:
                 return {"error": f"Member '{user_id}' was not found."}
@@ -840,6 +863,9 @@ async def clear_message_reactions(
         channel = ctx.channel
     else:
         channel = ctx.guild.get_channel(target_channel_id)
+    denied = caller_cannot_read(ctx, channel)
+    if denied:
+        return {"error": denied}
 
     if not channel or not hasattr(channel, "fetch_message"):
         return {"error": f"Channel ID {target_channel_id} was not found."}
@@ -917,6 +943,9 @@ async def get_message_reactions(
         channel = ctx.channel
     else:
         channel = ctx.guild.get_channel(target_channel_id)
+    denied = caller_cannot_read(ctx, channel)
+    if denied:
+        return {"error": denied}
 
     if not channel or not hasattr(channel, "fetch_message"):
         return {"error": f"Channel ID {target_channel_id} was not found."}

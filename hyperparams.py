@@ -162,6 +162,12 @@ AGENT_TOOL_PAYLOAD_MAX_CHARS: int = 2500
 # Max list items of a tool result fed back to the LLM
 AGENT_TOOL_PAYLOAD_MAX_ITEMS: int = 30
 
+# Seconds one model call may take before it counts as failed (a hung provider never holds a channel)
+AI_CALL_TIMEOUT_SECONDS: float = 60.0
+
+# Most model workers one turn tries before giving up
+AI_MAX_WORKER_ATTEMPTS: int = 6
+
 # ──────────────────────────── 10. Canvas & Rendering ────────────────────────
 
 # Rank card banner canvas dimensions

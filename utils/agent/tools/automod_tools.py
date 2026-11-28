@@ -49,22 +49,20 @@ def build_automod_trigger(
         limit = mention_limit if mention_limit is not None else 5
         return discord.AutoModTrigger(
             type=discord.AutoModRuleTriggerType.mention_spam,
-            mention_total_limit=limit,
+            mention_limit=max(1, min(int(limit), 50)),
         )
     elif t_type in ("preset", "keyword_preset", "presets"):
-        preset_enums = []
-        preset_map = {
-            "profanity": discord.AutoModPresets.profanity,
-            "sexual_content": discord.AutoModPresets.sexual_content,
-            "slurs": discord.AutoModPresets.slurs,
-        }
+        # AutoModPresets is a flag set (not a list): switch on each requested preset.
+        flags = discord.AutoModPresets.none()
         for p in (presets or ["profanity", "slurs"]):
-            p_clean = p.lower().strip()
-            if p_clean in preset_map:
-                preset_enums.append(preset_map[p_clean])
+            p_clean = str(p).lower().strip()
+            if p_clean in ("profanity", "sexual_content", "slurs"):
+                setattr(flags, p_clean, True)
+        if not flags.value:
+            flags.profanity = True
         return discord.AutoModTrigger(
             type=discord.AutoModRuleTriggerType.keyword_preset,
-            presets=preset_enums or [discord.AutoModPresets.profanity],
+            presets=flags,
         )
     else:
         return discord.AutoModTrigger(

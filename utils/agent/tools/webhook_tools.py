@@ -234,6 +234,7 @@ async def create_webhook(
         },
         "required": ["webhook_url", "content"],
     },
+    required_perm="manage_webhooks",
     category="admin",
     subagent="server_admin",
 )
@@ -244,19 +245,41 @@ async def send_webhook_message(
     username: Optional[str] = None,
     avatar_url: Optional[str] = None,
 ) -> Dict[str, Any]:
+    if not ctx.guild:
+        return {"error": "Webhook messages can only be sent from a server."}
     url = webhook_url.strip()
     if not url.startswith("https://discord.com/api/webhooks/") and not url.startswith("https://discordapp.com/api/webhooks/"):
         return {"error": "Invalid Discord webhook URL format."}
+    clean_content = (content or "").strip()[:2000]
+    if not clean_content:
+        return {"error": "The webhook message is empty."}
+    clean_avatar = (avatar_url or "").strip() or None
+    if clean_avatar:
+        from utils.network import check_url_safe
 
-    disp_username = username or "Dexel AI Notification"
+        safe, reason = await check_url_safe(clean_avatar)
+        if not safe or not clean_avatar.startswith("https://"):
+            return {"error": f"That avatar URL can't be used: {reason or 'it must be an https link'}"}
+
+    # Only webhooks of this server: a member must not be able to make Dexel post into other servers.
+    try:
+        async with aiohttp.ClientSession() as session:
+            hook = await discord.Webhook.from_url(url, session=session).fetch()
+    except Exception:
+        return {"error": "That webhook doesn't exist or can't be read."}
+    if getattr(hook, "guild_id", None) != ctx.guild.id:
+        return {"error": "That webhook belongs to another server. Use a webhook from this server."}
+
+    disp_username = (username or "Dexel AI Notification").strip()[:80] or "Dexel AI Notification"
 
     async def _execute_send_webhook():
         async with aiohttp.ClientSession() as session:
             webhook = discord.Webhook.from_url(url, session=session)
             await webhook.send(
-                content=content,
+                content=clean_content,
                 username=disp_username,
-                avatar_url=avatar_url,
+                avatar_url=clean_avatar,
+                allowed_mentions=discord.AllowedMentions.none(),
             )
         return f"Dispatched webhook message as **{disp_username}**."
 
@@ -265,9 +288,10 @@ async def send_webhook_message(
         "action_type": "🔗 Send Webhook Message",
         "target_name": disp_username,
         "target_id": "Webhook",
+        "required_perm": "manage_webhooks",
         "reason": "Send message via webhook",
         "description": f"Send webhook message as {disp_username}",
-        "impact_details": f"Message Preview: {content[:100]}...",
+        "impact_details": f"Message Preview: {clean_content[:100]}...",
         "hierarchy_check": "Passed",
         "func": _execute_send_webhook,
     })

@@ -345,14 +345,17 @@ class BatchActionPlanView(discord.ui.View):
 
         # Real-time permission & hierarchy verification at the exact moment of physical button click
         if self.ctx.guild:
-            member = self.ctx.guild.get_member(interaction.user.id)
+            from utils.members import resolve_member
+
+            member = interaction.user if isinstance(interaction.user, discord.Member) else await resolve_member(self.ctx.guild, interaction.user.id)
             if not member:
                 await interaction.response.send_message("❌ Execution Denied: You are no longer a member of this server.", ephemeral=True)
                 return
 
             is_admin = getattr(member.guild_permissions, "administrator", False)
             for action in self.ctx.staged_actions:
-                req_perm = action.get("required_perm")
+                # A step that didn't record its permission falls back to the permission of the tool that staged it.
+                req_perm = action.get("required_perm") or (registry._tools.get(action.get("name", ""), {}) or {}).get("required_perm")
                 if req_perm and not is_admin and not getattr(member.guild_permissions, req_perm, False):
                     await interaction.response.send_message(
                         f"❌ Execution Blocked: Your required permission '{req_perm}' is missing or has been revoked.",
@@ -362,7 +365,7 @@ class BatchActionPlanView(discord.ui.View):
 
                 target_id = action.get("target_id")
                 if target_id and str(target_id).isdigit():
-                    t_member = self.ctx.guild.get_member(int(target_id))
+                    t_member = await resolve_member(self.ctx.guild, int(target_id))
                     if t_member:
                         if member != self.ctx.guild.owner and t_member.top_role >= member.top_role and t_member != member:
                             await interaction.response.send_message(

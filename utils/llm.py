@@ -7,6 +7,7 @@ from typing import List, Optional, Tuple, Union, Any, Dict
 import discord
 from google import genai
 from config import config
+import hyperparams
 from utils.ui import COLOR_DEFAULT
 
 
@@ -65,17 +66,16 @@ class LLMHelper:
             return None
 
         # Use pooled Google workers
-        google_workers = [w for w in llm_pool.get_candidate_workers(providers=["google"]) if w.model.startswith("gemini")]
-        if not google_workers:
-            google_workers = [w for w in llm_pool.workers if w.provider == "google"]
+        google_workers = [w for w in llm_pool.get_candidate_workers(providers=["google"], healthy_only=True)
+                          if w.model.startswith("gemini")][:hyperparams.AI_MAX_WORKER_ATTEMPTS]
 
         for worker in google_workers:
             client = llm_pool.get_gemini_client(worker.api_key)
             for em_model in embed_models:
                 try:
-                    res = await client.aio.models.embed_content(
-                        model=em_model,
-                        contents=clean_text,
+                    res = await asyncio.wait_for(
+                        client.aio.models.embed_content(model=em_model, contents=clean_text),
+                        timeout=hyperparams.AI_CALL_TIMEOUT_SECONDS,
                     )
                     if res:
                         if hasattr(res, "embeddings") and res.embeddings:
@@ -113,7 +113,7 @@ class LLMHelper:
 
         model = worker.model
         if "flash-lite" in model or "3." in model:
-            response = await client.aio.models.generate_content(
+            response = await asyncio.wait_for(client.aio.models.generate_content(
                 model=model,
                 contents=contents,
                 config=genai.types.GenerateContentConfig(
@@ -122,13 +122,13 @@ class LLMHelper:
                         thinking_level=genai.types.ThinkingLevel.LOW
                     ),
                 ),
-            )
+            ), timeout=hyperparams.AI_CALL_TIMEOUT_SECONDS)
         else:
-            response = await client.aio.models.generate_content(
+            response = await asyncio.wait_for(client.aio.models.generate_content(
                 model=model,
                 contents=contents,
                 config=genai.types.GenerateContentConfig(max_output_tokens=max_output_tokens),
-            )
+            ), timeout=hyperparams.AI_CALL_TIMEOUT_SECONDS)
 
         candidate = response.candidates[0] if (response and response.candidates) else None
         parts = (candidate.content.parts if (candidate and candidate.content) else []) or []
@@ -165,12 +165,12 @@ class LLMHelper:
         else:
             messages.append({"role": "user", "content": final_prompt})
 
-        resp = await client.chat.completions.create(
+        resp = await asyncio.wait_for(client.chat.completions.create(
             model=worker.model,
             messages=messages,
             max_tokens=max_output_tokens,
             temperature=0.4,
-        )
+        ), timeout=hyperparams.AI_CALL_TIMEOUT_SECONDS)
 
         actual_text = resp.choices[0].message.content or "" if resp.choices else ""
         tokens_used = getattr(resp.usage, "total_tokens", 0) if getattr(resp, "usage", None) else 0
@@ -201,9 +201,12 @@ class LLMHelper:
             raise RuntimeError("All models failed for custom key.")
 
         # Pooled multi-key & multi-tier routing
-        candidates = llm_pool.get_candidate_workers()
+        candidates = llm_pool.get_candidate_workers(requires_vision=bool(images), healthy_only=True)
+        if not candidates:
+            candidates = llm_pool.soonest_recovering()
         if not candidates:
             raise RuntimeError("No LLM workers available in pool.")
+        candidates = candidates[:hyperparams.AI_MAX_WORKER_ATTEMPTS]
 
         last_err = None
         for worker in candidates:
@@ -221,8 +224,7 @@ class LLMHelper:
                     continue
             except Exception as e:
                 logger.warning(f"[LLMHelper] Worker {worker.label} failed: {e}. Trying fallback...")
-                if is_rate_limit_or_overloaded_error(e):
-                    llm_pool.mark_cooldown(worker, e)
+                llm_pool.mark_cooldown(worker, e)
                 last_err = e
                 continue
 
@@ -258,7 +260,7 @@ class LLMHelper:
                     return text_response, tokens_used
                 raise RuntimeError("Empty response received from LLM model.")
             except Exception as e:
-                print(f"[LLMHelper] Attempt {attempt + 1}/{attempts} failed: {e}")
+                logger.warning(f"[LLMHelper] Attempt {attempt + 1}/{attempts} failed: {e}")
                 if attempt < attempts - 1:
                     await asyncio.sleep(wait_time)
 
@@ -310,7 +312,7 @@ async def build_dynamic_system_prompt(
     ]
 
     if guild:
-        member = user if isinstance(user, discord.Member) else (guild.get_member(user.id) if hasattr(guild, "get_member") else None)
+        member = user if isinstance(user, discord.Member) else (guild.get_member(user.id) if hasattr(guild, "get_member") else None)  # cache-ok: prompt context only
         perms = member.guild_permissions if member else getattr(user, "guild_permissions", None)
         
         calculated_admin = (getattr(perms, "administrator", False) or getattr(perms, "manage_guild", False)) if perms else False

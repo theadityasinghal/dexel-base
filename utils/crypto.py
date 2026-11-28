@@ -54,27 +54,29 @@ def scrub_sensitive_data(text: str) -> str:
     return scrubbed
 
 
-_warned_about_encryption_key = False
+class EncryptionKeyMissing(RuntimeError):
+    """ENCRYPTION_KEY is not set, so members' own API keys can't be stored or read."""
+
+
+def byok_enabled() -> bool:
+    """Own API keys (BYOK) work only when ENCRYPTION_KEY is set."""
+    return bool((os.getenv("ENCRYPTION_KEY") or "").strip())
+
 
 def _get_fernet_key() -> bytes:
-    """Derives a stable 32-byte url-safe base64 key for Fernet encryption."""
-    global _warned_about_encryption_key
-    raw_secret = os.getenv("ENCRYPTION_KEY")
+    """A 32-byte url-safe base64 Fernet key derived from ENCRYPTION_KEY.
+
+    There is deliberately no fallback secret: a key derived from a public constant (this repo is open source)
+    or from the bot token would let anyone with database access decrypt every stored API key."""
+    raw_secret = (os.getenv("ENCRYPTION_KEY") or "").strip()
     if not raw_secret:
-        if not _warned_about_encryption_key:
-            logger.info("ENCRYPTION_KEY is not explicitly set; falling back to secondary config secrets.")
-            _warned_about_encryption_key = True
-        raw_secret = (
-            getattr(config, "SUPABASE_SECRET_KEY", None)
-            or getattr(config, "DISCORD_TOKEN", None)
-            or "dexel-default-key-secret-entropy-pad"
-        )
+        raise EncryptionKeyMissing("ENCRYPTION_KEY is not set; own API keys are disabled.")
     digest = hashlib.sha256(raw_secret.encode("utf-8")).digest()
     return base64.urlsafe_b64encode(digest)
 
 
 def encrypt_api_key(plain_key: str) -> str:
-    """Encrypts an API key string into a safe encrypted ciphertext string."""
+    """Encrypts an API key string. Raises EncryptionKeyMissing when ENCRYPTION_KEY is not set."""
     if not plain_key or not plain_key.strip():
         return ""
     fernet = Fernet(_get_fernet_key())

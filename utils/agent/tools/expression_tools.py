@@ -101,14 +101,16 @@ async def create_guild_sticker(
     mod_reason = f"Dexel AI by {ctx.author.display_name}: {reason or 'Sticker creation requested'}"
 
     # Download sticker image bytes
+    from utils.network import UnsafeURLError, safe_get
+
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(image_url.strip()) as resp:
-                if resp.status != 200:
-                    return {"error": f"Failed to download sticker image from URL (HTTP {resp.status})."}
-                image_bytes = await resp.read()
-    except Exception as e:
-        return {"error": f"Error downloading sticker image: {str(e)}"}
+        status, image_bytes, _, _ = await safe_get(image_url.strip(), timeout=10.0, max_bytes=524288 + 1)
+    except UnsafeURLError as e:
+        return {"error": f"That image address can't be fetched: {e}"}
+    except Exception:
+        return {"error": "Error downloading the sticker image."}
+    if status != 200:
+        return {"error": f"Failed to download sticker image from URL (HTTP {status})."}
 
     if len(image_bytes) > 524288:  # 512 KB
         return {"error": "Sticker image file size exceeds the Discord 512 KB limit."}
@@ -352,14 +354,16 @@ async def create_soundboard_sound(
     mod_reason = f"Dexel AI by {ctx.author.display_name}: {reason or 'Soundboard creation requested'}"
 
     # Fetch audio bytes
+    from utils.network import UnsafeURLError, safe_get
+
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(audio_url.strip()) as resp:
-                if resp.status != 200:
-                    return {"error": f"Failed to download audio file from URL (HTTP {resp.status})."}
-                audio_bytes = await resp.read()
-    except Exception as e:
-        return {"error": f"Error downloading audio: {str(e)}"}
+        status, audio_bytes, _, _ = await safe_get(audio_url.strip(), timeout=10.0, max_bytes=524288 + 1)
+    except UnsafeURLError as e:
+        return {"error": f"That audio address can't be fetched: {e}"}
+    except Exception:
+        return {"error": "Error downloading the audio file."}
+    if status != 200:
+        return {"error": f"Failed to download audio file from URL (HTTP {status})."}
 
     if len(audio_bytes) > 524288:  # 512 KB
         return {"error": "Audio file size exceeds the 512 KB soundboard limit."}

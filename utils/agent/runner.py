@@ -14,7 +14,8 @@ from utils.agent.context import ToolContext
 from utils.agent.registry import registry
 # Import tools so they are loaded in registry
 import utils.agent.tools  # noqa: F401
-from utils.llm_pool import llm_pool, PoolWorker, is_rate_limit_or_overloaded_error
+from utils.ai_errors import AIErrorKind, AIUnavailableError, exhausted, wrap
+from utils.llm_pool import llm_pool, PoolWorker
 
 # Suppress AFC warning since Dexel intentionally executes its own tool calls
 logging.getLogger("google_genai.models").setLevel(logging.ERROR)
@@ -61,6 +62,25 @@ def _truncate_tool_payload(obj: Any, max_str_len: int = hyperparams.AGENT_TOOL_P
     elif isinstance(obj, dict):
         return {k: _truncate_tool_payload(v, max_str_len, max_list_items) for k, v in obj.items()}
     return obj
+
+
+async def _timed(coro: Any) -> Any:
+    """One provider call, cut off after AI_CALL_TIMEOUT_SECONDS so a hung provider can't stall a turn."""
+    return await asyncio.wait_for(coro, timeout=hyperparams.AI_CALL_TIMEOUT_SECONDS)
+
+
+async def _run_calls(calls: List[Any], name_of: Callable[[Any], str], run_one: Callable[[Any], Coroutine]) -> List[Any]:
+    """Run one reply's tool calls. When any of them changes something they run one by one in the model's order
+    (a later step may use what an earlier one staged or created); read-only batches run concurrently."""
+    if any(registry.is_mutation(name_of(c)) for c in calls):
+        results: List[Any] = []
+        for c in calls:
+            try:
+                results.append(await run_one(c))
+            except Exception as e:  # same shape as gather(return_exceptions=True)
+                results.append(e)
+        return results
+    return list(await asyncio.gather(*(run_one(c) for c in calls), return_exceptions=True))
 
 
 class AgentRunner:
@@ -202,6 +222,7 @@ class AgentRunner:
         system_instruction: str,
         tools: List[types.Tool],
         models_to_try: Optional[List[str]] = None,
+        requires_vision: bool = False,
     ) -> Tuple[Any, str]:
         """Executes Google Gemini model cascade with pooled (Model + API Key) rotation."""
         sanitized_contents = self._sanitize_contents(contents)
@@ -230,7 +251,7 @@ class AgentRunner:
                     model_tools = None if "gemma" in model_name.lower() else tools
 
                     if is_gemini_3:
-                        response = await self.gemini_client.aio.models.generate_content(
+                        response = await _timed(self.gemini_client.aio.models.generate_content(
                             model=model_name,
                             contents=sanitized_contents,
                             config=types.GenerateContentConfig(
@@ -241,9 +262,9 @@ class AgentRunner:
                                     thinking_level=types.ThinkingLevel.LOW
                                 ),
                             ),
-                        )
+                        ))
                     else:
-                        response = await self.gemini_client.aio.models.generate_content(
+                        response = await _timed(self.gemini_client.aio.models.generate_content(
                             model=model_name,
                             contents=sanitized_contents,
                             config=types.GenerateContentConfig(
@@ -251,7 +272,7 @@ class AgentRunner:
                                 tools=model_tools,
                                 temperature=0.4,
                             ),
-                        )
+                        ))
                     if response and response.candidates:
                         candidate = response.candidates[0]
                         if candidate.content and candidate.content.parts:
@@ -270,12 +291,17 @@ class AgentRunner:
             if candidate_fallback:
                 return candidate_fallback
 
-            raise RuntimeError(f"All Gemini cascade models failed for custom key. Last error: {last_error}")
+            raise exhausted("All Gemini models failed for the custom key.", last_error)
 
         # Default bot pool path (Round-Robin across Google keys for Tier 1 Gemini 3.5, Tier 2 Gemini 3.1, etc.)
-        google_workers = llm_pool.get_candidate_workers(providers=["google"])
+        google_workers = llm_pool.get_candidate_workers(providers=["google"], requires_vision=requires_vision,
+                                                        healthy_only=True)
         if not google_workers:
-            google_workers = [w for w in llm_pool.workers if w.provider == "google"]
+            # Everything is cooling down: a short overload bench is worth one more try, long benches are not.
+            google_workers = llm_pool.soonest_recovering(providers=["google"])
+        if not google_workers:
+            raise exhausted("All Google Gemini workers are cooling down.")
+        google_workers = google_workers[:hyperparams.AI_MAX_WORKER_ATTEMPTS]
 
         candidate_fallback = None
         for worker in google_workers:
@@ -286,7 +312,7 @@ class AgentRunner:
                 model_tools = None if "gemma" in model_name.lower() else tools
 
                 if is_gemini_3:
-                    response = await client.aio.models.generate_content(
+                    response = await _timed(client.aio.models.generate_content(
                         model=model_name,
                         contents=sanitized_contents,
                         config=types.GenerateContentConfig(
@@ -297,9 +323,9 @@ class AgentRunner:
                                 thinking_level=types.ThinkingLevel.LOW
                             ),
                         ),
-                    )
+                    ))
                 else:
-                    response = await client.aio.models.generate_content(
+                    response = await _timed(client.aio.models.generate_content(
                         model=model_name,
                         contents=sanitized_contents,
                         config=types.GenerateContentConfig(
@@ -307,7 +333,7 @@ class AgentRunner:
                             tools=model_tools,
                             temperature=0.4,
                         ),
-                    )
+                    ))
 
                 if response and response.candidates:
                     candidate = response.candidates[0]
@@ -323,15 +349,14 @@ class AgentRunner:
                     last_error = f"Empty parts ({finish_reason})"
             except Exception as e:
                 logger.warning(f"[AgentRunner] Worker '{worker.label}' failed: {e}. Trying fallback...")
-                if is_rate_limit_or_overloaded_error(e):
-                    llm_pool.mark_cooldown(worker, e)
+                llm_pool.mark_cooldown(worker, e)
                 last_error = e
                 continue
 
         if candidate_fallback:
             return candidate_fallback
 
-        raise RuntimeError(f"All pooled Gemini cascade workers failed. Last error: {last_error}")
+        raise exhausted("All pooled Gemini workers failed.", last_error)
 
     async def _run_gemini_loop(
         self,
@@ -381,12 +406,11 @@ class AgentRunner:
                     system_instruction=system_instruction,
                     tools=tools,
                     models_to_try=models,
+                    requires_vision=bool(images),
                 )
             except Exception as e:
                 logger.error(f"[AgentRunner] Gemini ReAct iteration {iteration + 1} failed: {e}")
-                if iteration == 0 and not self.is_custom_provider:
-                    raise
-                return f"⚠️ An error occurred while generating AI response: {str(e)}", total_tokens, (chat_history or [])
+                raise wrap(e)
 
             usage = getattr(response, "usage_metadata", None)
             if usage:
@@ -398,7 +422,8 @@ class AgentRunner:
             if not response.candidates or not response.candidates[0].content or not response.candidates[0].content.parts:
                 finish_reason = getattr(response.candidates[0], "finish_reason", "UNKNOWN") if (response and response.candidates) else "NO_CANDIDATES"
                 logger.warning(f"[AgentRunner] Gemini returned empty or filtered response ({finish_reason})")
-                return f"⚠️ Empty or filtered response received from AI model ({finish_reason}).", total_tokens, (chat_history or [])
+                raise AIUnavailableError(f"Empty or filtered response ({finish_reason})", kind=AIErrorKind.BLOCKED,
+                                         retryable=False)
 
             candidate = response.candidates[0]
             candidate_content = candidate.content
@@ -450,8 +475,7 @@ class AgentRunner:
                 duration_ms = max(1, int((asyncio.get_event_loop().time() - t0) * 1000))
                 return tool_name, tool_result, duration_ms
 
-            tasks = [_run_single_tool(call) for call in function_calls]
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+            results = await _run_calls(function_calls, lambda c: c.name, _run_single_tool)
 
             tool_response_parts: List[types.Part] = []
             for i, res in enumerate(results):
@@ -577,10 +601,10 @@ class AgentRunner:
                 if tools:
                     kwargs["tools"] = tools
 
-                response = await self.openai_client.chat.completions.create(**kwargs)
+                response = await _timed(self.openai_client.chat.completions.create(**kwargs))
             except Exception as e:
-                logger.error(f"[AgentRunner] OpenAI/Grok ReAct iteration {iteration + 1} failed: {e}")
-                return f"⚠️ An error occurred with the AI provider ({self.provider}): {str(e)}", total_tokens, (chat_history or [])
+                logger.error(f"[AgentRunner] {self.provider} ReAct iteration {iteration + 1} failed: {e}")
+                raise wrap(e)
 
             if response.usage:
                 total_prompt_tokens += response.usage.prompt_tokens or 0
@@ -619,8 +643,7 @@ class AgentRunner:
                 duration_ms = max(1, int((asyncio.get_event_loop().time() - t0) * 1000))
                 return tool_id, tool_name, tool_result, duration_ms
 
-            tasks = [_run_single_openai_tool(tc) for tc in msg.tool_calls]
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+            results = await _run_calls(msg.tool_calls, lambda tc: tc.function.name, _run_single_openai_tool)
 
             for i, res in enumerate(results):
                 tc = msg.tool_calls[i]
@@ -744,16 +767,20 @@ class AgentRunner:
                         "https://api.anthropic.com/v1/messages",
                         headers=headers,
                         json=payload_data,
-                        timeout=aiohttp.ClientTimeout(total=60),
+                        timeout=aiohttp.ClientTimeout(total=hyperparams.AI_CALL_TIMEOUT_SECONDS),
                     ) as resp:
                         if resp.status != 200:
                             err_text = await resp.text()
-                            logger.error(f"[AgentRunner] Anthropic HTTP {resp.status}: {err_text}")
-                            return f"⚠️ Anthropic API Error ({resp.status}): {err_text[:200]}", total_tokens, (chat_history or [])
+                            logger.error(f"[AgentRunner] Anthropic HTTP {resp.status}: {err_text[:500]}")
+                            err = RuntimeError(f"Anthropic HTTP {resp.status}")
+                            err.status_code = resp.status  # type: ignore[attr-defined]
+                            raise wrap(err)
                         data = await resp.json()
+                except AIUnavailableError:
+                    raise
                 except Exception as e:
                     logger.error(f"[AgentRunner] Anthropic call failed: {e}")
-                    return f"⚠️ Anthropic API request failed: {str(e)}", total_tokens, (chat_history or [])
+                    raise wrap(e)
 
                 usage = data.get("usage", {})
                 total_tokens += (usage.get("input_tokens", 0) + usage.get("output_tokens", 0))
@@ -779,8 +806,7 @@ class AgentRunner:
                     duration_ms = max(1, int((asyncio.get_event_loop().time() - t0) * 1000))
                     return tu_id, tu_name, tool_result, duration_ms
 
-                tasks = [_run_single_anthropic_tool(tu) for tu in tool_use_blocks]
-                results = await asyncio.gather(*tasks, return_exceptions=True)
+                results = await _run_calls(tool_use_blocks, lambda tu: tu.get("name", ""), _run_single_anthropic_tool)
 
                 tool_result_blocks = []
                 for i, res in enumerate(results):
@@ -883,7 +909,10 @@ class AgentRunner:
             except Exception as e:
                 if not self.is_custom_provider:
                     logger.warning(f"[AgentRunner] Google agent execution failed ({e}). Checking secondary pool fallbacks...")
-                    fallback_workers = [w for w in llm_pool.get_candidate_workers() if w.provider != "google"]
+                    fallback_workers = [
+                        w for w in llm_pool.get_candidate_workers(requires_vision=bool(images), healthy_only=True)
+                        if w.provider != "google"
+                    ][:3]
                     for fb_worker in fallback_workers:
                         try:
                             logger.info(f"[AgentRunner] Cascading agent execution to fallback worker: {fb_worker.label}")
@@ -910,10 +939,9 @@ class AgentRunner:
                             return res
                         except Exception as fb_err:
                             logger.warning(f"[AgentRunner] Fallback worker {fb_worker.label} failed: {fb_err}")
-                            if is_rate_limit_or_overloaded_error(fb_err):
-                                llm_pool.mark_cooldown(fb_worker, fb_err)
+                            llm_pool.mark_cooldown(fb_worker, fb_err)
                             continue
-                raise e
+                raise wrap(e)
         elif self.provider in ("openai", "groq", "grok", "openrouter", "nvidia", "custom"):
             return await self._run_openai_loop(
                 ctx=ctx,

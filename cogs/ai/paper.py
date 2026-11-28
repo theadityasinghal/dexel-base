@@ -14,6 +14,7 @@ import httpx
 from utils.rate_limiter import ai_cooldown
 from utils.llm import LLMHelper
 from utils.ui import COLOR_DEFAULT, ModernV2LayoutView, create_v2_card_view
+from utils.ai_cache import ai_cache
 
 logger = logging.getLogger("dexel.paper")
 
@@ -98,7 +99,7 @@ class PaperAskModal(discord.ui.Modal):
 
         response, tokens = await self.llm.askllm(prompt)
         if tokens > 0 and hasattr(interaction.client, "db_manager") and interaction.client.db_manager:
-            await interaction.client.db_manager.add_token_usage(interaction.user.id, tokens)
+            ai_cache.record_token_consumption(interaction.client.db_manager, interaction.user.id, tokens)
 
         view = create_v2_card_view(
             title=f"Q&A: {self.paper.title[:100]}",
@@ -337,7 +338,7 @@ class PaperView(ModernV2LayoutView):
 
         response, tokens = await self.llm.askllm(prompt)
         if tokens > 0 and hasattr(interaction.client, "db_manager") and interaction.client.db_manager:
-            await interaction.client.db_manager.add_token_usage(interaction.user.id, tokens)
+            ai_cache.record_token_consumption(interaction.client.db_manager, interaction.user.id, tokens)
 
         view = create_v2_card_view(
             title=f"Key Insights: {paper.title[:100]}",
@@ -365,7 +366,7 @@ class PaperView(ModernV2LayoutView):
 
         response, tokens = await self.llm.askllm(prompt)
         if tokens > 0 and hasattr(interaction.client, "db_manager") and interaction.client.db_manager:
-            await interaction.client.db_manager.add_token_usage(interaction.user.id, tokens)
+            ai_cache.record_token_consumption(interaction.client.db_manager, interaction.user.id, tokens)
 
         view = create_v2_card_view(
             title=f"Technical Deep Dive: {paper.title[:100]}",
@@ -387,7 +388,7 @@ class PaperView(ModernV2LayoutView):
 
         response, tokens = await self.llm.askllm(prompt)
         if tokens > 0 and hasattr(interaction.client, "db_manager") and interaction.client.db_manager:
-            await interaction.client.db_manager.add_token_usage(interaction.user.id, tokens)
+            ai_cache.record_token_consumption(interaction.client.db_manager, interaction.user.id, tokens)
 
         view = create_v2_card_view(
             title=f"ELI5: {paper.title[:100]}",

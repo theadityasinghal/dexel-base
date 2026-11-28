@@ -13,6 +13,9 @@ from discord.ext import commands
 from google.genai import types
 
 from config import config
+from utils import ai_error_ui
+from utils.ai_errors import AIUnavailableError
+from utils.error_logger import ErrorLogger
 from utils.crypto import decrypt_api_key
 from utils.rate_limiter import ai_cooldown, command_cooldown, GlobalRateLimiter, AIRateLimited
 from utils.llm import LLMHelper, build_dynamic_system_prompt
@@ -89,7 +92,7 @@ def sanitize_ai_output(text: str) -> str:
         getattr(config, "GOOGLE_LLM_API", None),
     ]
     google_keys = getattr(config, "GOOGLE_LLM_API_KEYS", []) or []
-    if isinstance(google_keys, list):
+    if isinstance(google_keys, (list, tuple)):
         raw_secrets.extend(google_keys)
     elif isinstance(google_keys, str):
         raw_secrets.append(google_keys)
@@ -413,11 +416,15 @@ def build_warning_view(max_limit: int, current_used: int) -> ModernV2LayoutView:
 build_warning_embed = build_warning_view
 
 
+MAX_IMAGES_PER_MESSAGE = 4
+MAX_IMAGE_BYTES = 10 * 1024 * 1024  # larger pictures are skipped instead of read into memory
+
+
 async def extract_message_images(message: discord.Message) -> List[Tuple[bytes, str]]:
     """Extract image byte payloads and mime types from message attachments."""
     images = []
-    for att in message.attachments:
-        if att.content_type and att.content_type.startswith("image/"):
+    for att in message.attachments[:MAX_IMAGES_PER_MESSAGE]:
+        if att.content_type and att.content_type.startswith("image/") and (att.size or 0) <= MAX_IMAGE_BYTES:
             try:
                 data = await att.read()
                 mime = att.content_type or mimetypes.guess_type(att.filename)[0] or "image/png"
@@ -726,12 +733,17 @@ class AIChat(commands.GroupCog, name="ai", description="Configure AI chat, check
 
         chat_history = list(self.chat_sessions[ctx.channel_id])
         async with ctx.channel.typing():
-            response_text, tokens, updated_contents = await runner.run(
-                ctx=new_ctx,
-                user_prompt=revision_prompt,
-                system_instruction=system_instruction,
-                chat_history=chat_history,
-            )
+            try:
+                response_text, tokens, updated_contents = await runner.run(
+                    ctx=new_ctx,
+                    user_prompt=revision_prompt,
+                    system_instruction=system_instruction,
+                    chat_history=chat_history,
+                )
+            except AIUnavailableError as e:
+                logger.warning(f"[AIChat] Plan revision failed in channel {ctx.channel_id}: {e}")
+                await ai_error_ui.notify(ctx.channel, e)
+                return
             if updated_contents:
                 self.chat_sessions[ctx.channel_id] = deque(updated_contents, maxlen=20)
 
@@ -741,7 +753,7 @@ class AIChat(commands.GroupCog, name="ai", description="Configure AI chat, check
                 elif k_source == "guild" and ctx.guild:
                     await db.record_provider_telemetry("guild", ctx.guild.id, p_type, m_name, total_tokens=tokens)
                 else:
-                    await db.add_token_usage(ctx.author_id, tokens)
+                    ai_cache.record_token_consumption(db, ctx.author_id, tokens)
 
             updated_plan: Optional[PlanState] = new_ctx.extra.get("proposed_plan")
             if updated_plan:
@@ -890,6 +902,10 @@ class AIChat(commands.GroupCog, name="ai", description="Configure AI chat, check
         except (discord.NotFound, discord.HTTPException) as e:
             logger.info(f"[AIChat] Channel {ctx.channel_id} became unavailable during batch turn: {e}")
             return
+        except AIUnavailableError as e:
+            logger.warning(f"[AIChat] batch turn failed in channel {ctx.channel_id}: {e}")
+            await ai_error_ui.notify(ctx.channel, e)
+            return
 
         if updated_contents:
             self.chat_sessions[ctx.channel_id] = deque(updated_contents, maxlen=20)
@@ -905,7 +921,7 @@ class AIChat(commands.GroupCog, name="ai", description="Configure AI chat, check
             elif k_source == "guild" and ctx.guild:
                 await db.record_provider_telemetry("guild", ctx.guild.id, p_type, m_name, total_tokens=tokens)
             else:
-                await db.add_token_usage(ctx.author_id, tokens)
+                ai_cache.record_token_consumption(db, ctx.author_id, tokens)
 
         embeds_to_send = []
         if getattr(new_ctx, "staged_actions", None):
@@ -1076,6 +1092,10 @@ class AIChat(commands.GroupCog, name="ai", description="Configure AI chat, check
         except (discord.NotFound, discord.HTTPException) as e:
             logger.info(f"[AIChat] Channel {ctx.channel_id} became unavailable during follow-up turn: {e}")
             return
+        except AIUnavailableError as e:
+            logger.warning(f"[AIChat] follow-up turn failed in channel {ctx.channel_id}: {e}")
+            await ai_error_ui.notify(ctx.channel, e)
+            return
 
         if updated_contents:
             self.chat_sessions[ctx.channel_id] = deque(updated_contents, maxlen=20)
@@ -1092,7 +1112,7 @@ class AIChat(commands.GroupCog, name="ai", description="Configure AI chat, check
             elif k_source == "guild" and ctx.guild:
                 await db.record_provider_telemetry("guild", ctx.guild.id, p_type, m_name, total_tokens=tokens)
             else:
-                new_total = await db.add_token_usage(ctx.author_id, tokens)
+                new_total = ai_cache.record_token_consumption(db, ctx.author_id, tokens)
 
         warning_embed = None
         if usage_info["tokens_used"] < 0.8 * usage_info["max_limit"] and new_total >= 0.8 * usage_info["max_limit"]:
@@ -1483,7 +1503,7 @@ class AIChat(commands.GroupCog, name="ai", description="Configure AI chat, check
             return
 
         # Pre-execution channel permission check
-        bot_member = message.guild.me or message.guild.get_member(self.bot.user.id)
+        bot_member = message.guild.me or message.guild.get_member(self.bot.user.id)  # cache-ok: Dexel itself
         if bot_member and hasattr(message.channel, "permissions_for"):
             perms = message.channel.permissions_for(bot_member)
             can_send = perms.send_messages_in_threads if isinstance(message.channel, discord.Thread) else perms.send_messages
@@ -1495,6 +1515,14 @@ class AIChat(commands.GroupCog, name="ai", description="Configure AI chat, check
                 return
 
         await self._handle_channel_chat(message, db, limiter, config_row)
+
+    async def _report_ai_failure(self, message: discord.Message, error: BaseException, context: str) -> None:
+        """Log the raw AI failure for the owner and show the member one short card (throttled per channel)."""
+        try:
+            await ErrorLogger.log_error(self.bot, error=error, message=message, context=context)
+        except Exception:
+            pass
+        await ai_error_ui.notify(message.channel, error, reply_to=message)
 
     async def _handle_dm_chat(self, message: discord.Message, db: Any, limiter: Optional[GlobalRateLimiter]) -> None:
         if limiter:
@@ -1732,6 +1760,8 @@ class AIChat(commands.GroupCog, name="ai", description="Configure AI chat, check
                         await message.channel.send(view=warn_view)
             except discord.Forbidden as e:
                 logger.debug(f"Forbidden error responding to DM from user {message.author.id}: {e}")
+            except AIUnavailableError as e:
+                await self._report_ai_failure(message, e, "AI DM chat")
 
     async def _handle_channel_chat(self, message: discord.Message, db: Any, limiter: Optional[GlobalRateLimiter], config_row: dict) -> None:
         reply_enabled = bool(config_row.get("reply_enabled", True)) if config_row else True
@@ -1764,7 +1794,7 @@ class AIChat(commands.GroupCog, name="ai", description="Configure AI chat, check
 
                 author_member = message.author
                 if message.guild and not isinstance(author_member, discord.Member) and hasattr(message.guild, "get_member"):
-                    author_member = message.guild.get_member(message.author.id) or author_member
+                    author_member = message.guild.get_member(message.author.id) or author_member  # cache-ok: message author
 
                 is_user_admin = False
                 if isinstance(author_member, discord.Member):
@@ -2028,6 +2058,8 @@ class AIChat(commands.GroupCog, name="ai", description="Configure AI chat, check
                     f"Forbidden error handling AI message in channel {message.channel.id} (guild {message.guild.id}): {e}"
                 )
                 return
+            except AIUnavailableError as e:
+                await self._report_ai_failure(message, e, "AI channel chat")
 
 
 async def setup(bot: commands.Bot) -> None:

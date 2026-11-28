@@ -42,8 +42,9 @@ async def get_user_invite_stats(ctx: ToolContext, user_id: Optional[Union[int, s
     stats = await db.get_user_invites(ctx.guild.id, target_id)
     rank, total_recruiters = await db.get_user_invite_rank(ctx.guild.id, target_id)
 
-    target_user = ctx.guild.get_member(target_id) or ctx.bot.get_user(target_id)
-    username = getattr(target_user, "display_name", str(target_id))
+    from utils.members import person_name
+
+    username = person_name(ctx.bot, ctx.guild, target_id, fallback=str(target_id))
 
     return {
         "guild_id": ctx.guild.id,
@@ -90,8 +91,9 @@ async def get_invite_leaderboard(ctx: ToolContext, limit: int = 5) -> Dict[str, 
     entries = []
     for rank, row in enumerate(rows, start=1):
         uid = row["user_id"]
-        member = ctx.guild.get_member(uid)
-        name = getattr(member, "display_name", f"User {uid}")
+        from utils.members import person_name
+
+        name = person_name(ctx.bot, ctx.guild, uid)
         entries.append({
             "rank": rank,
             "user_id": uid,

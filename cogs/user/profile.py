@@ -568,7 +568,10 @@ class ProfileView(ModernV2LayoutView):
 
         elif section == "server_info":
             joined_ts = int(self.member.joined_at.timestamp()) if hasattr(self.member, "joined_at") and self.member.joined_at else 0
-            joined_members = sorted((m for m in self.guild.members if m.joined_at), key=lambda m: m.joined_at)
+            from utils.members import ensure_chunked
+
+            await ensure_chunked(self.guild)
+            joined_members = sorted((m for m in self.guild.members if m.joined_at), key=lambda m: m.joined_at)  # cache-ok: after ensure_chunked
             try:
                 join_position = str(joined_members.index(self.member) + 1)
             except ValueError:
@@ -635,8 +638,9 @@ class ProfileView(ModernV2LayoutView):
             for f in top_friends:
                 f_uid = f.get("user_id", f.get("companion_id", 0))
                 if f_uid:
-                    u = self.guild.get_member(f_uid) or self.bot.get_user(f_uid)
-                    comp_names[f_uid] = u.display_name if u else f"User {f_uid}"
+                    from utils.members import person_name
+
+                    comp_names[f_uid] = person_name(self.bot, self.guild, f_uid)
 
             guild_names = {}
             for s in top_servers:
@@ -713,7 +717,9 @@ class Info(commands.Cog):
             await interaction.followup.send("User not found.")
             return
 
-        member = interaction.guild.get_member(target_user.id) or target_user
+        from utils.members import resolve_member
+
+        member = await resolve_member(interaction.guild, target_user.id) or target_user
 
         try:
             full_user = await self.bot.fetch_user(member.id)

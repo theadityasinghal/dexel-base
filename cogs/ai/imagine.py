@@ -8,6 +8,7 @@ from discord.ext import commands
 import httpx
 
 from config import config
+from utils.ai_cache import ai_cache
 from utils.rate_limiter import ai_cooldown
 from utils.agent.tools.image_tools import (
     SUPPORTED_IMAGE_MODELS,
@@ -137,7 +138,7 @@ class Imagine(commands.Cog):
             return
 
         if db:
-            await db.add_token_usage(interaction.user.id, token_cost)
+            ai_cache.record_token_consumption(db, interaction.user.id, token_cost)
 
         filename = f"imagine_{gen_seed}.jpg"
         file = discord.File(io.BytesIO(img_bytes), filename=filename)

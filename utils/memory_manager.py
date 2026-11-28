@@ -1,6 +1,7 @@
 import logging
 from typing import List, Any
 from utils.db import DatabaseManager
+from utils.ai_cache import ai_cache
 
 logger = logging.getLogger("dexel.memory")
 
@@ -81,7 +82,7 @@ async def update_memory(
         res, tokens = await llm_instance.askllm(prompt, include_safety_prompt=False, max_output_tokens=3000)
         result = res
         if tokens > 0 and db and hasattr(db, "add_token_usage"):
-            await db.add_token_usage(user_id, tokens)
+            ai_cache.record_token_consumption(db, user_id, tokens)
     except Exception as e:
         logger.warning(f"[MemoryManager] Update failed for user {user_id}: {e}")
         return current_memory
@@ -123,7 +124,7 @@ async def prompt_update_memory(
     try:
         result, tokens = await llm_instance.askllm(prompt, include_safety_prompt=False, max_output_tokens=3000)
         if tokens > 0 and db and hasattr(db, "add_token_usage"):
-            await db.add_token_usage(user_id, tokens)
+            ai_cache.record_token_consumption(db, user_id, tokens)
     except Exception as e:
         logger.warning(f"[MemoryManager] Prompt memory update failed for user {user_id}: {e}")
         return current_memory

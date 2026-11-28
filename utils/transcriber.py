@@ -69,7 +69,7 @@ def is_audio_attachment(attachment: discord.Attachment) -> bool:
 def get_audio_attachments(message: discord.Message) -> List[discord.Attachment]:
     """Extract all audio/voice attachments from a message that are within the size limit."""
     audio_atts = []
-    for att in message.attachments:
+    for att in (getattr(message, "attachments", None) or []):
         if is_audio_attachment(att):
             audio_atts.append(att)
     return audio_atts

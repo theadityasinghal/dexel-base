@@ -148,7 +148,7 @@ class Transcribe(commands.Cog):
 
         # Check guild configuration if inside a server
         if message.guild:
-            bot_member = message.guild.me or message.guild.get_member(self.bot.user.id)
+            bot_member = message.guild.me or message.guild.get_member(self.bot.user.id)  # cache-ok: Dexel itself
             if bot_member and hasattr(message.channel, "permissions_for"):
                 perms = message.channel.permissions_for(bot_member)
                 can_send = perms.send_messages_in_threads if isinstance(message.channel, discord.Thread) else perms.send_messages
