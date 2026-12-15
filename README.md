@@ -17,20 +17,20 @@ A production-grade, multi-purpose Discord bot. Open sourced as a reference imple
 
 > This is the **base** edition of Dexel. Every feature here is free and self-hostable. No tiers, no external dashboard, no lock-in. Clone it, run it, learn from it, fork it.
 >
-> Just want Dexel in your server without hosting it? The hosted bot lives at **[dexel.tech](https://dexel.tech)** ([docs](https://dexel.tech/docs)), and you can **[add it to Discord](https://dexel.tech/invite?ref=github)** in a minute.
+> Just want Dexel in your server without hosting it? The hosted bot lives at **[dexel.tech](https://dexel.tech)** ([docs](https://dexel.tech/docs), [pricing](https://dexel.tech/pricing), [MCP](https://dexel.tech/mcp)), and you can **[add it to Discord](https://dexel.tech/invite?ref=github)** in a minute.
 
 ## What's inside
 
 | Area | Highlights |
 |---|---|
-| **Admin hub** | `/dashboard`: turn modules on and off, limit commands to channels, and edit server rules, info and the word filter. Every module has a `/<module> setup` panel with 1-click setup |
-| **AI agent & BYOK** | ReAct loop with a model cascade and conversation self-repair, 140+ tools, sub-agent delegation, staged action plans with approval, per-user long-term memory, vision and voice input, and members' or servers' own provider keys (OpenAI, Gemini, Groq, Grok, Anthropic, OpenRouter) |
-| **Music** | Wavelink 3.x & Lavalink v4 booth with live controls, vote skip, loop modes, session autoplay, lyrics, history, liked songs, resume after restart, and playlists you can import from Spotify, YouTube or JioSaavn |
-| **Tickets** | Numbered tickets in private threads, topics, one card per ticket that follows its state, claim/release, AI answers from a server FAQ (embeddings), staff calls, `.txt` transcripts and AI summaries on close |
-| **Giveaways** | Scheduled starts, entry rules (roles, activity points, account/server age), bonus entries, draw audit trail, pause/resume/edit/reroll, split-or-steal |
-| **Moderation** | Warn/kick/ban/timeout/slowmode/nuke with history and temp bans, nickname dehoisting, and an audit log for members, messages, roles, channels, invites, voice and AutoMod |
-| **Community** | Starboard, activity points with role tiers and graphs, invite tracking with fake/left detection and invite roles, welcome/goodbye cards and a welcome DM, counting game |
-| **Utility** | Reddit/YouTube/GitHub feeds, AFK with mention inbox, reminders with timezones, translation, channel summaries, arXiv papers, LeetCode stats, image generation, and data download/delete in `/settings` |
+| **[Admin hub](https://dexel.tech/docs/module-dashboard)** | `/dashboard`: turn modules on and off, limit commands to channels, and edit server rules, info and the word filter. Every module has a `/<module> setup` panel with 1-click setup |
+| **[AI agent & BYOK](https://dexel.tech/docs/module-ai)** | ReAct loop with a model cascade and conversation self-repair, 140+ tools, sub-agent delegation, staged action plans with approval, per-user long-term memory, vision and voice input, and members' or servers' own provider keys (OpenAI, Gemini, Groq, Grok, Anthropic, OpenRouter) |
+| **[Music](https://dexel.tech/docs/module-music)** | Wavelink 3.x & Lavalink v4 booth with live controls, vote skip, loop modes, session autoplay, lyrics, history, liked songs, resume after restart, and playlists you can import from Spotify, YouTube or JioSaavn |
+| **[Tickets](https://dexel.tech/docs/module-ticket)** | Numbered tickets in private threads, topics, one card per ticket that follows its state, claim/release, AI answers from a server FAQ (embeddings), staff calls, `.txt` transcripts and AI summaries on close |
+| **[Giveaways](https://dexel.tech/docs/module-giveaway)** | Scheduled starts, entry rules (roles, activity points, account/server age), bonus entries, draw audit trail, pause/resume/edit/reroll, split-or-steal |
+| **[Moderation](https://dexel.tech/docs/module-moderation)** | Warn/kick/ban/timeout/slowmode/nuke with history and temp bans, nickname dehoisting, and an audit log for members, messages, roles, channels, invites, voice and AutoMod |
+| **[Community](https://dexel.tech/docs/module-activity)** | [Starboard](https://dexel.tech/docs/module-starboard), activity points with role tiers and graphs, [invite tracking](https://dexel.tech/docs/module-invites) with fake/left detection and invite roles, [welcome/goodbye cards](https://dexel.tech/docs/module-greetings) and a welcome DM, [counting game](https://dexel.tech/docs/module-games) |
+| **[Utility](https://dexel.tech/docs/module-tools)** | [Reddit/YouTube/GitHub feeds](https://dexel.tech/docs/module-feed), [AFK](https://dexel.tech/docs/module-afk) with mention inbox, [reminders](https://dexel.tech/docs/module-reminders) with timezones, translation, channel summaries, arXiv papers, LeetCode stats, image generation, and data download/delete in `/settings` |
 
 Every interactive surface uses **Discord Components V2** (`LayoutView` + `Container`). No legacy embed-only interfaces.
 
